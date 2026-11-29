@@ -83,9 +83,9 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
 
 QColor portColor(DataType type, const ThemeColors &colors, const QString &id)
 {
-    if (type == DataType::Control)
+    if (type == DataType::Control || type == DataType::Switch)
         return colors.control;
-    if (type == DataType::Image || type == DataType::ImageOrBytes)
+    if (type == DataType::Image || type == DataType::ImageOrBytes || type == DataType::Color)
         return colors.image;
     if (type == DataType::WaveformChannel && channelPortIndex(id) >= 0)
         return waveformChannelColor(channelPortIndex(id), colors);

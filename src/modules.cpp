@@ -508,6 +508,10 @@ const ParameterDefinition *parameterDefinition(const ModuleDefinition &module, c
 
 bool acceptsParameter(const ParameterDefinition &parameter, const QJsonValue &value)
 {
+    if (parameter.kind == ParameterKind::Color) {
+        const QString color = value.toString();
+        return color.size() == 7 && color.startsWith('#') && QColor(color).isValid();
+    }
     if (parameter.kind == ParameterKind::Choice) {
         return value.isString() && std::any_of(parameter.choices.cbegin(), parameter.choices.cend(),
                                                [&value](const auto &item) { return item.value == value.toString(); });

@@ -10,6 +10,7 @@ namespace {
 const QString imageSection = QStringLiteral("图像与采集");
 const QString colorSection = QStringLiteral("曝光与色彩");
 const QString sensorSection = QStringLiteral("高级传感器");
+const QString lightSection = QStringLiteral("板载灯");
 
 // Presets exposed by the 4.x sensor API. Some cannot be used with every pixel format.
 struct Resolution {
@@ -50,6 +51,35 @@ QByteArray tuple(std::initializer_list<QByteArray> values)
 {
     return '(' + QList<QByteArray>(values.begin(), values.end()).join(", ") + ')';
 }
+}
+
+int openMvLegacyRgbIndex(const QString &port)
+{
+    for (size_t index = 0; index < openMvLegacyRgbLeds.size(); ++index) {
+        if (port == QLatin1String(openMvLegacyRgbLeds[index].id))
+            return int(index);
+    }
+    return -1;
+}
+
+bool migrateOpenMvRgbSettings(QJsonObject &settings, bool hasLegacyWires)
+{
+    bool hadChannels = false;
+    int rgb = 0;
+    for (const auto &light : openMvLegacyRgbLeds) {
+        const QLatin1String key(light.id);
+        const QJsonValue state = settings.value(key);
+        if (!state.isUndefined() && state != "on" && state != "off")
+            return false;
+        hadChannels |= !state.isUndefined();
+        rgb = (rgb << 8) | (state == "on" ? 255 : 0);
+        settings.remove(key);
+    }
+    if (hadChannels && !settings.contains(openMvRgb))
+        settings.insert(openMvRgb, QColor::fromRgb(rgb).name());
+    if (hasLegacyWires)
+        settings.insert(openMvLegacyRgbInputs, "on");
+    return true;
 }
 
 QList<ParameterDefinition> openMvParameters()
@@ -117,12 +147,18 @@ QList<ParameterDefinition> openMvParameters()
     for (int index = 0; index < 8; ++index)
         settings.insert(registerPosition + index, number(QString("blackReg%1").arg(index),
             QString("黑电平寄存器 %1").arg(index + 1), 0, 0, 255, sensorSection));
+    settings.append({openMvRgb, "RGB 颜色", ParameterKind::Color, "#000000", 0, 0, 0, true, false, {}, lightSection});
+    settings.append(choice(openMvInfrared, "红外补光", "off", switchChoices, lightSection));
+    settings.append({openMvLegacyRgbInputs, "旧版 RGB 接线", ParameterKind::Choice, "off",
+                     0, 0, 0, false, true, switchChoices, lightSection});
     return settings;
 }
 
 bool openMvParameterVisible(const ParameterDefinition &parameter, const QJsonObject &settings)
 {
     const QString &id = parameter.id;
+    if (id == openMvLegacyRgbInputs)
+        return false;
     if (parameter.section.isEmpty())
         return true;
     if (settings.value("source") != "builtin")
@@ -273,21 +309,105 @@ QByteArray openMvCaptureScript(const QJsonObject &settings, QString &error)
     const bool adaptiveLargeFrame = !jpeg && !integer("previewJpegQuality") && outputPixels > 4 * 1024 * 1024;
     if (adaptiveLargeFrame)
         script += "quality = 32\n";
-    script += "print('FantasyHost camera ready')\n"
-              "while True:\n";
+    script += R"py(from pyb import LED, Timer, USB_VCP
+usb = USB_VCP()
+red, green, blue, infrared = (LED(1), LED(2), LED(3), LED(4))
+red_on, green_on, blue_on = red.on, green.on, blue.on
+red_off, green_off, blue_off = red.off, green.off, blue.off
+rgb = (0, 0, 0)
+rgb_timer = None
+rgb_channels = ()
+rgb_period = 0
+led_data = b''
+
+def start_rgb_period(_):
+    (red_on if rgb[0] else red_off)()
+    (green_on if rgb[1] else green_off)()
+    (blue_on if rgb[2] else blue_off)()
+
+def end_red_pulse(_):
+    if rgb[0] < 255:
+        red_off()
+
+def end_green_pulse(_):
+    if rgb[1] < 255:
+        green_off()
+
+def end_blue_pulse(_):
+    if rgb[2] < 255:
+        blue_off()
+
+def set_lights(value):
+    global rgb, rgb_timer, rgb_channels, rgb_period
+    if value & 0x1000000:
+        infrared.on()
+    else:
+        infrared.off()
+    levels = ((value >> 16) & 255, (value >> 8) & 255, value & 255)
+    if any(0 < level < 255 for level in levels):
+        rgb = levels
+        if rgb_timer is None:
+            rgb_timer = Timer(5, freq=250)
+            rgb_period = rgb_timer.period() + 1
+            callbacks = (end_red_pulse, end_green_pulse, end_blue_pulse)
+            rgb_channels = tuple(rgb_timer.channel(index + 1, Timer.OC_TIMING,
+                                 compare=rgb_period // 2, callback=callbacks[index]) for index in range(3))
+            rgb_timer.callback(start_rgb_period)
+        for index, level in enumerate(levels):
+            compare = rgb_period * level // 255 if 0 < level < 255 else rgb_period // 2
+            rgb_channels[index].compare(compare)
+    else:
+        if rgb_timer is not None:
+            rgb_timer.deinit()
+            rgb_timer = None
+            rgb_channels = ()
+        rgb = levels
+        start_rgb_period(None)
+
+def service_leds():
+    global led_data
+    data = usb.read(32)
+    if not data:
+        return
+    led_data = (led_data + data)[-64:]
+    while b'\n' in led_data:
+        command, led_data = led_data.split(b'\n', 1)
+        if len(command) != 9 or command[:2] != b'!L':
+            continue
+        try:
+            lights = int(command[2:], 16)
+        except ValueError:
+            continue
+        set_lights(lights)
+        usb.write(b'+L' + command[2:] + b'\n')
+
+set_lights(0)
+try:
+    print('FantasyHost camera ready')
+    while True:
+        service_leds()
+)py";
     if (adaptiveLargeFrame) {
         // Keep 5 MP preview transfers small enough for the full-speed USB CDC link.
-        script += "    frame = sensor.snapshot().compress(quality=quality)\n"
-                  "    size = frame.size()\n"
-                  "    if size > 196608:\n"
-                  "        quality = max(10, quality - 5)\n"
-                  "    elif size < 131072:\n"
-                  "        quality = min(45, quality + 1)\n";
+        script += "        frame = sensor.snapshot().compress(quality=quality)\n"
+                  "        size = frame.size()\n"
+                  "        if size > 196608:\n"
+                  "            quality = max(10, quality - 5)\n"
+                  "        elif size < 131072:\n"
+                  "            quality = min(45, quality + 1)\n";
     } else if (!jpeg && integer("previewJpegQuality"))
-        script += "    sensor.snapshot().compress(quality=" + value("previewJpegQuality") + ")\n";
+        script += "        sensor.snapshot().compress(quality=" + value("previewJpegQuality") + ")\n";
     else
-        script += "    sensor.snapshot()\n";
+        script += "        sensor.snapshot()\n";
     // Even with the capture delay disabled, yield to USB processing between snapshots.
-    script += "    time.sleep_ms(" + QByteArray::number(std::max(1, integer("captureDelay"))) + ")\n";
+    const QByteArray delay = QByteArray::number(std::max(1, integer("captureDelay")));
+    script += "        deadline = time.ticks_add(time.ticks_ms(), " + delay + ")\n"
+              "        remaining = time.ticks_diff(deadline, time.ticks_ms())\n"
+              "        while remaining > 0:\n"
+              "            time.sleep_ms(min(remaining, 10))\n"
+              "            service_leds()\n"
+              "            remaining = time.ticks_diff(deadline, time.ticks_ms())\n"
+              "finally:\n"
+              "    set_lights(0)\n";
     return script;
 }

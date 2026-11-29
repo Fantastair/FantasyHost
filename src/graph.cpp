@@ -160,7 +160,15 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
     const bool scalarInput = input->type == DataType::Any && (output->type == DataType::Bytes || output->type == DataType::Number);
     const bool singleToBundle = input->type == DataType::Waveform && output->type == DataType::WaveformChannel;
     const bool imageInput = input->type == DataType::ImageOrBytes && (output->type == DataType::Image || output->type == DataType::Bytes);
-    if (output->type != input->type && !scalarInput && !singleToBundle && !imageInput) {
+    const bool switchInput = input->type == DataType::Switch
+        && (output->type == DataType::Number || output->type == DataType::Bytes || output->type == DataType::Control);
+    const bool colorInput = input->type == DataType::Color
+        && (output->type == DataType::Number || output->type == DataType::Bytes || output->type == DataType::Control);
+    if (output->type != input->type && !scalarInput && !singleToBundle && !imageInput && !switchInput && !colorInput) {
+        if (input->type == DataType::Switch)
+            return "开关输入接受数值、开关字节或启停控制信号。";
+        if (input->type == DataType::Color)
+            return "RGB 输入接受颜色、RGB 数值或字节，以及启停控制信号。";
         if (input->type == DataType::Control || output->type == DataType::Control)
             return "控制信号需要连接控制输出与控制输入。";
         if (input->type == DataType::Waveform)
@@ -275,6 +283,13 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
 
     Graph candidate;
     QMap<QUuid, QSizeF> legacyCameraPreviews;
+    QSet<QUuid> legacyRgbTargets;
+    const QJsonArray edges = root.value("connections").toArray();
+    for (const QJsonValue &entry : edges) {
+        const Endpoint target = readEndpoint(entry.toObject().value("to"));
+        if (openMvLegacyRgbIndex(target.port) >= 0)
+            legacyRgbTargets.insert(target.node);
+    }
     for (const QJsonValue &entry : root.value("nodes").toArray()) {
         const QJsonObject object = entry.toObject();
         const QUuid id(object.value("id").toString());
@@ -295,6 +310,10 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         QJsonObject parameters = defaultParameters(*definition);
         QJsonObject values = object.value("parameters").toObject();
         const bool camera = type == openMvType;
+        if (camera && !migrateOpenMvRgbSettings(values, legacyRgbTargets.contains(id))) {
+            error = "工程包含无效的 OpenMV RGB 灯参数。";
+            return false;
+        }
         const QJsonValue oldFrameMode = values.value(openMvFrameMode);
         const bool legacyPreview = camera && (oldFrameMode.isUndefined() || oldFrameMode == "both" || oldFrameMode == "preview");
         if (legacyPreview || (camera && oldFrameMode == "output"))
@@ -323,7 +342,7 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         candidate.nodes_.insert(id, Node{id, type, {x.toDouble(), y.toDouble()}, parameters, camera ? QSizeF{} : size});
     }
 
-    for (const QJsonValue &entry : root.value("connections").toArray()) {
+    for (const QJsonValue &entry : edges) {
         const QJsonObject object = entry.toObject();
         const QUuid id(object.value("id").toString());
         if (id.isNull() || candidate.connections_.contains(id)) {

@@ -6,9 +6,11 @@
 #include <QSerialPort>
 #include <QSerialPortInfo>
 #include <QSignalBlocker>
+#include <QStringList>
 #include <QTimer>
 #include <QtEndian>
 #include <algorithm>
+#include <cmath>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #endif
@@ -27,6 +29,12 @@ struct CaptureConfiguration {
     int warmUp = 300;
 };
 
+struct LedExchange {
+    int value;
+    bool previousDtr;
+    QByteArray response;
+};
+
 constexpr auto cameraSource = "source";
 constexpr auto jpegPort = "jpeg";
 constexpr auto stdoutPort = "stdout";
@@ -38,11 +46,84 @@ constexpr int frameStallTimeoutMs = 500;
 constexpr int maxConsecutiveShortFrames = 12;
 constexpr int restartTimeoutMs = 5000;
 constexpr int scriptStartupDelayMs = 350;
+constexpr int debugBaud = 921600;
+constexpr int dataBaud = 115200;
+constexpr int ledTimeoutMs = 3000;
+constexpr int rgbBits = 0xffffff;
+constexpr int infraredBit = 1 << 24;
 const QByteArray captureReadyMessage = "FantasyHost camera ready";
 
 quint32 readWord(const QByteArray &data, qsizetype offset = 0)
 {
     return qFromLittleEndian<quint32>(data.constData() + offset);
+}
+
+int manualRgb(const QJsonObject &settings)
+{
+    return QColor(settings.value(openMvRgb).toString("#000000")).rgb() & rgbBits;
+}
+
+std::optional<bool> ledSignal(const Packet &packet)
+{
+    if (const auto *number = std::get_if<double>(&packet)) {
+        if (std::isfinite(*number))
+            return *number != 0;
+    } else if (const auto *command = std::get_if<ControlCommand>(&packet)) {
+        return *command == ControlCommand::Start || *command == ControlCommand::Resume;
+    } else if (const auto *bytes = std::get_if<QByteArray>(&packet)) {
+        if (bytes->size() == 1 && (bytes->at(0) == 0 || bytes->at(0) == 1))
+            return bytes->at(0) == 1;
+        const QByteArray text = bytes->trimmed().toLower();
+        if (text == "1" || text == "on")
+            return true;
+        if (text == "0" || text == "off")
+            return false;
+    }
+    return std::nullopt;
+}
+
+std::optional<int> rgbSignal(const Packet &packet, int manual)
+{
+    if (const auto *color = std::get_if<QColor>(&packet)) {
+        if (color->isValid())
+            return color->rgb() & rgbBits;
+    } else if (const auto *number = std::get_if<double>(&packet)) {
+        if (*number >= 0 && *number <= rgbBits && std::trunc(*number) == *number)
+            return int(*number);
+    } else if (const auto *command = std::get_if<ControlCommand>(&packet)) {
+        return *command == ControlCommand::Start || *command == ControlCommand::Resume ? manual : 0;
+    } else if (const auto *bytes = std::get_if<QByteArray>(&packet)) {
+        QByteArray text = bytes->trimmed().toLower();
+        if (text == "on" || text == "off")
+            return text == "on" ? manual : 0;
+        if (text.startsWith("0x"))
+            text = '#' + text.mid(2);
+        if (text.size() == 7 && text.startsWith('#')) {
+            const QColor color(QString::fromLatin1(text));
+            if (color.isValid())
+                return color.rgb() & rgbBits;
+        }
+    }
+    return std::nullopt;
+}
+
+QByteArray ledWireValue(int value)
+{
+    return QByteArray::number(value, 16).rightJustified(7, '0');
+}
+
+QList<PortDefinition> cameraInputs(const QJsonObject &settings)
+{
+    QList<PortDefinition> inputs{
+        {controlPort, "控制", DataType::Control},
+        {openMvRgb, "RGB 颜色", DataType::Color},
+        {openMvInfrared, "红外补光", DataType::Switch},
+    };
+    if (settings.value(openMvLegacyRgbInputs) == "on") {
+        for (const auto &light : openMvLegacyRgbLeds)
+            inputs.append({light.id, light.label, DataType::Switch});
+    }
+    return inputs;
 }
 
 class OpenMvCamera final : public Module {
@@ -52,6 +133,7 @@ public:
         pollTimer.setSingleShot(true);
         pollTimer.setTimerType(Qt::PreciseTimer);
         responseTimer.setSingleShot(true);
+        ledTimer.setSingleShot(true);
         serial.setReadBufferSize(maxFrameBytes);
         QObject::connect(&serial, &QSerialPort::readyRead, &serial, [this] { readResponse(); });
         QObject::connect(&serial, &QSerialPort::errorOccurred, &serial, [this](QSerialPort::SerialPortError error) {
@@ -85,14 +167,8 @@ public:
                 operation = "脚本输出";
             fail(QString("OpenMV %1读取超时（已接收 %2/%3 字节）。").arg(operation).arg(response.size()).arg(expected));
         });
-        QObject::connect(&pollTimer, &QTimer::timeout, &serial, [this] {
-            if (configurationPhase == ConfigurationPhase::WaitingForStop)
-                request(Command::ScriptRunning, 4);
-            else if (waitingForScript || !framebufferEnabled)
-                request(Command::OutputSize, 4);
-            else
-                request(Command::FrameInfo, 12);
-        });
+        QObject::connect(&pollTimer, &QTimer::timeout, &serial, [this] { poll(); });
+        QObject::connect(&ledTimer, &QTimer::timeout, &serial, [this] { finishLedExchange(false); });
     }
 
     bool open(QString &error) override
@@ -123,7 +199,7 @@ public:
         {
             const QSignalBlocker block(&serial);
             serial.setPortName(name);
-            if (!serial.setBaudRate(921600) || !serial.open(QIODevice::ReadWrite)) {
+            if (!serial.setBaudRate(debugBaud) || !serial.open(QIODevice::ReadWrite)) {
                 error = QString("无法打开 OpenMV 串口 %1：%2").arg(name, serial.errorString());
                 return false;
             }
@@ -158,8 +234,14 @@ public:
     {
         pollTimer.stop();
         responseTimer.stop();
+        ledTimer.stop();
         if (serial.isOpen()) {
             const QSignalBlocker block(&serial);
+            if (ledExchange) {
+                flushWrites();
+                restoreDebugTransport();
+                serial.clear(QSerialPort::Input);
+            }
             // Finish the in-flight reply before sending commands to release the framebuffer.
             QElapsedTimer elapsed;
             elapsed.start();
@@ -197,6 +279,14 @@ public:
         waitingForScript = false;
         ownsScript = false;
         failed = false;
+        ledExchange.reset();
+        legacyRgbInputs.fill(std::nullopt);
+        rgbInput.reset();
+        infraredInput.reset();
+        appliedLights.reset();
+        rejectedLights.reset();
+        ledError.clear();
+        pollAfterLed = false;
     }
 
     bool applyParameters(QString &error) override
@@ -230,8 +320,23 @@ public:
 
     void receive(const QString &port, const Packet &packet) override
     {
+        if (failed)
+            return;
+        if (port == openMvRgb) {
+            updateLightInput(rgbInput, rgbSignal(packet, manualRgb(parameters)));
+            return;
+        }
+        if (port == openMvInfrared) {
+            updateLightInput(infraredInput, ledSignal(packet));
+            return;
+        }
+        const int channel = openMvLegacyRgbIndex(port);
+        if (channel >= 0) {
+            updateLightInput(legacyRgbInputs[channel], ledSignal(packet));
+            return;
+        }
         const auto *control = std::get_if<ControlCommand>(&packet);
-        if (port != controlPort || !control || failed)
+        if (port != controlPort || !control)
             return;
 
         switch (*control) {
@@ -273,6 +378,18 @@ public:
             schedulePoll();
     }
 
+    void resetInput(const QString &port) override
+    {
+        const int previous = ledValue(parameters);
+        if (port == openMvRgb)
+            rgbInput.reset();
+        else if (port == openMvInfrared)
+            infraredInput.reset();
+        else if (const int channel = openMvLegacyRgbIndex(port); channel >= 0)
+            legacyRgbInputs[channel].reset();
+        ledSettingsChanged(previous);
+    }
+
     std::optional<Packet> currentOutput(const QString &port) const override
     {
         if (port == imagePort && !latestImage.isNull())
@@ -306,6 +423,7 @@ private:
 
     void parametersChanged(const QJsonObject &previous) override
     {
+        ledSettingsChanged(ledValue(previous));
         if (!connected || !captureStarted || failed)
             return;
         if (previous.value(openMvFrameMode) != parameters.value(openMvFrameMode)) {
@@ -372,6 +490,10 @@ private:
     void readResponse()
     {
         const QByteArray bytes = serial.readAll();
+        if (ledExchange && !failed) {
+            readLedResponse(bytes);
+            return;
+        }
         if (failed || !expected)
             return;
         response.append(bytes);
@@ -498,6 +620,9 @@ private:
             }
             ownsScript = true;
             waitingForScript = true;
+            appliedLights = 0;
+            rejectedLights.reset();
+            ledError.clear();
             startupClock.start();
         }
         captureStarted = true;
@@ -608,13 +733,24 @@ private:
             status = QString("%1 · %2 × %3").arg(firmware).arg(frameSize.width()).arg(frameSize.height());
         if (!configurationError.isEmpty())
             status += "\n已恢复原相机设置，面板保留本次编辑。\n" + configurationError;
+        if (!ledError.isEmpty()) {
+            status += "\n" + ledError;
+        } else if (ownsScript && !waitingForScript && appliedLights && *appliedLights) {
+            QStringList lights;
+            const int color = *appliedLights & rgbBits;
+            if (color)
+                lights.append("RGB " + QColor::fromRgb(color).name().toUpper());
+            if (*appliedLights & infraredBit)
+                lights.append("红外补光");
+            status += "\n板载灯 · " + lights.join("、");
+        }
         io.report(status);
     }
 
     void schedulePoll()
     {
         pollTimer.stop();
-        if (failed)
+        if (failed || ledExchange)
             return;
         if (configurationPhase == ConfigurationPhase::Queued) {
             restartCapture();
@@ -626,7 +762,7 @@ private:
             fail("无法设置 OpenMV 图像缓冲区。");
             return;
         }
-        if (state != ControlState::Running && !startupClock.isValid())
+        if (state != ControlState::Running && !startupClock.isValid() && !ledUpdatePending())
             return;
         const int timeout = minimumStartupTimeoutMs + capture.warmUp;
         if (startupClock.isValid() && startupClock.hasExpired(timeout)) {
@@ -649,6 +785,126 @@ private:
         pollTimer.start(interval);
     }
 
+    void poll()
+    {
+        if (configurationPhase == ConfigurationPhase::WaitingForStop) {
+            request(Command::ScriptRunning, 4);
+            return;
+        }
+        if (ledUpdatePending() && (!pollAfterLed || state != ControlState::Running)) {
+            beginLedExchange();
+            return;
+        }
+        pollAfterLed = false;
+        if (waitingForScript || !framebufferEnabled)
+            request(Command::OutputSize, 4);
+        else
+            request(Command::FrameInfo, 12);
+    }
+
+    int ledValue(const QJsonObject &settings) const
+    {
+        int color = rgbInput.value_or(manualRgb(settings));
+        if (!rgbInput) {
+            for (size_t index = 0; index < legacyRgbInputs.size(); ++index) {
+                if (legacyRgbInputs[index]) {
+                    const int component = 0xff << (16 - 8 * index);
+                    color = *legacyRgbInputs[index] ? color | component : color & ~component;
+                }
+            }
+        }
+        return infraredInput.value_or(settings.value(openMvInfrared) == "on") ? color | infraredBit : color;
+    }
+
+    bool ledUpdatePending() const
+    {
+        const int wanted = ledValue(parameters);
+        return ownsScript && captureStarted && !waitingForScript
+            && wanted != appliedLights && wanted != rejectedLights;
+    }
+
+    template<typename T>
+    void updateLightInput(std::optional<T> &input, std::optional<T> value)
+    {
+        if (!value || input == value)
+            return;
+        const int previous = ledValue(parameters);
+        input = value;
+        ledSettingsChanged(previous);
+    }
+
+    void ledSettingsChanged(int previous)
+    {
+        if (previous == ledValue(parameters))
+            return;
+        rejectedLights.reset();
+        if (!expected && !pollTimer.isActive() && ledUpdatePending())
+            schedulePoll();
+    }
+
+    void beginLedExchange()
+    {
+        // Legacy USBDBG does not deliver input to the script. Switch the same USB CDC connection
+        // to data mode at a request boundary, then restore USBDBG after the script acknowledges.
+        const int value = ledValue(parameters);
+        ledExchange.emplace(LedExchange{value, serial.isDataTerminalReady(), {}});
+        const QByteArray command = "!L" + ledWireValue(value) + '\n';
+        if (!serial.setDataTerminalReady(true) || !serial.setBaudRate(dataBaud)
+            || serial.write(command) != command.size()) {
+            finishLedExchange(false);
+            return;
+        }
+        ledTimer.start(ledTimeoutMs);
+    }
+
+    void readLedResponse(const QByteArray &bytes)
+    {
+        auto &reply = ledExchange->response;
+        reply.append(bytes);
+        const QByteArray ack = "+L" + ledWireValue(ledExchange->value) + '\n';
+        const qsizetype index = reply.indexOf(ack);
+        if (index < 0) {
+            reply = reply.right(maxOutputBytes);
+            return;
+        }
+        reply.remove(index, ack.size());
+        const QByteArray scriptOutput = std::move(reply);
+        finishLedExchange(true);
+        if (!scriptOutput.isEmpty() && state == ControlState::Running && parameters.value("scriptOutput") != "off")
+            io.publish(stdoutPort, scriptOutput);
+    }
+
+    bool restoreDebugTransport()
+    {
+        ledTimer.stop();
+        const bool dtr = ledExchange->previousDtr;
+        ledExchange.reset();
+        const bool baudSet = serial.setBaudRate(debugBaud);
+        const bool dtrSet = serial.setDataTerminalReady(dtr);
+        return baudSet && dtrSet;
+    }
+
+    void finishLedExchange(bool acknowledged)
+    {
+        const int value = ledExchange->value;
+        if (!restoreDebugTransport()) {
+            fail("板载灯操作后无法恢复 OpenMV 图像通讯。");
+            return;
+        }
+        if (acknowledged) {
+            appliedLights = value;
+            ledError.clear();
+        } else {
+            serial.clear(QSerialPort::Input);
+            appliedLights.reset();
+            rejectedLights = value;
+            ledError = "相机未确认板载灯设置。";
+        }
+        pollAfterLed = true;
+        reportCaptureState();
+        schedulePoll();
+    }
+
     void fail(const QString &error)
     {
         if (failed)
@@ -656,12 +912,14 @@ private:
         failed = true;
         pollTimer.stop();
         responseTimer.stop();
+        ledTimer.stop();
         io.fail(error);
     }
 
     QSerialPort serial;
     QTimer pollTimer;
     QTimer responseTimer;
+    QTimer ledTimer;
     QElapsedTimer startupClock;
     QElapsedTimer restartClock;
     QByteArray response;
@@ -675,6 +933,13 @@ private:
     QImage latestImage;
     QSize frameSize;
     QString firmware;
+    std::array<std::optional<bool>, openMvLegacyRgbLeds.size()> legacyRgbInputs;
+    std::optional<int> rgbInput;
+    std::optional<bool> infraredInput;
+    std::optional<LedExchange> ledExchange;
+    std::optional<int> appliedLights;
+    std::optional<int> rejectedLights;
+    QString ledError;
     quint64 connectionSession = 0;
     int expected = 0;
     int shortFrames = 0;
@@ -687,6 +952,7 @@ private:
     bool waitingForScript = false;
     bool ownsScript = false;
     bool failed = false;
+    bool pollAfterLed = false;
 };
 }
 
@@ -700,13 +966,14 @@ ModuleDefinition openMvDefinition()
 {
     ModuleDefinition definition{
         openMvType, "OpenMV4 Cam H7 Plus", "通过 USB 控制相机，输出图像帧、JPEG 字节和脚本打印内容。",
-        {{controlPort, "控制", DataType::Control}},
+        {},
         {{imagePort, "图像", DataType::Image}, {jpegPort, "JPEG 帧", DataType::Bytes}, {stdoutPort, "脚本输出", DataType::Bytes}},
         openMvParameters(),
         [](ModuleCallbacks callbacks) -> std::unique_ptr<Module> {
             return std::make_unique<OpenMvCamera>(std::move(callbacks));
         },
     };
+    definition.dynamicInputs = &cameraInputs;
     definition.manualOpen = true;
     definition.closedStatus = "相机未连接";
     return definition;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QColor>
 #include <QImage>
 #include <QJsonObject>
 #include <QList>
@@ -14,13 +15,13 @@
 class WaveformViewport;
 struct SpectrumFrame;
 
-enum class DataType { Bytes, Number, Waveform, WaveformChannel, Any, Control, Image, ImageOrBytes };
-enum class ParameterKind { Number, SerialPort, Choice, TextTemplate };
+enum class DataType { Bytes, Number, Waveform, WaveformChannel, Any, Control, Image, ImageOrBytes, Switch, Color };
+enum class ParameterKind { Number, SerialPort, Choice, TextTemplate, Color };
 enum class ControlCommand { Start, Pause, Resume, Stop };
 enum class ControlAction { RunStop, PauseResume };
 enum class ControlState { Stopped, Running, Paused };
 using WaveformPacket = std::shared_ptr<const WaveformViewport>;
-using Packet = std::variant<QByteArray, double, WaveformPacket, ControlCommand, QImage>;
+using Packet = std::variant<QByteArray, double, WaveformPacket, ControlCommand, QImage, QColor>;
 inline const QString waveformViewportPort = QStringLiteral("viewport");
 inline const QString controlPort = QStringLiteral("control");
 inline const QString imagePort = QStringLiteral("image");

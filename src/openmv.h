@@ -2,11 +2,28 @@
 
 #include "modules.h"
 
+#include <array>
+
 class QSerialPortInfo;
 
 inline const QString openMvType = QStringLiteral("openmv");
 inline const QString openMvFrameMode = QStringLiteral("frameMode");
 
+struct OpenMvLed {
+    const char *id;
+    const char *label;
+};
+
+inline const QString openMvRgb = QStringLiteral("ledRgb");
+inline const QString openMvInfrared = QStringLiteral("ledInfrared");
+inline const QString openMvLegacyRgbInputs = QStringLiteral("legacyRgbInputs");
+
+inline constexpr std::array<OpenMvLed, 3> openMvLegacyRgbLeds{{
+    {"ledRed", "红灯"}, {"ledGreen", "绿灯"}, {"ledBlue", "蓝灯"},
+}};
+
+int openMvLegacyRgbIndex(const QString &port);
+bool migrateOpenMvRgbSettings(QJsonObject &settings, bool hasLegacyWires);
 bool isOpenMvPort(const QSerialPortInfo &port);
 ModuleDefinition openMvDefinition();
 QList<ParameterDefinition> openMvParameters();

@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QColorDialog>
 #include <QDockWidget>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -29,6 +30,7 @@
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QPointer>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSerialPortInfo>
@@ -54,6 +56,14 @@
 #endif
 
 namespace {
+void showColor(QPushButton &button, const QColor &color)
+{
+    QPixmap swatch(16, 16);
+    swatch.fill(color);
+    button.setIcon(QIcon(swatch));
+    button.setText(color.name().toUpper());
+}
+
 const QString projectFilter = "FantasyHost 工程 (*.fhgraph)";
 const QString appearanceSetting = "view/appearance";
 constexpr qsizetype serialPreviewLimit = 16 * 1024;
@@ -817,6 +827,19 @@ void MainWindow::refreshInspector()
                     baud->setEditText(QString::number(node->parameters.value("baud").toInt()));
             });
             editor = baud;
+        } else if (parameter.kind == ParameterKind::Color) {
+            auto *button = new QPushButton(formPane);
+            showColor(*button, QColor(current.toString()));
+            connect(button, &QPushButton::clicked, this, [this, id, key = parameter.id, button] {
+                const QPointer<QPushButton> editor(button);
+                const QColor color = QColorDialog::getColor(QColor(button->text()), this, "选择 RGB 颜色",
+                                                            QColorDialog::DontUseNativeDialog);
+                if (color.isValid() && editor) {
+                    setParameter(id, key, color.name());
+                    showColor(*editor, color);
+                }
+            });
+            editor = button;
         } else if (parameter.kind == ParameterKind::Number) {
             const double maximum = parameter.id == "triggerChannel" ? scopeChannels(node->parameters) : parameter.maximum;
             auto *number = new NumberEditor(parameter, maximum, current.toDouble(), formPane);
