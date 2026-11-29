@@ -187,6 +187,7 @@ public:
         configurationPhase = ConfigurationPhase::Idle;
         configurationError.clear();
         latestJpeg.clear();
+        latestImage = {};
         startupClock.invalidate();
         state = ControlState::Stopped;
         framebufferEnabled = false;
@@ -196,7 +197,6 @@ public:
         waitingForScript = false;
         ownsScript = false;
         failed = false;
-        io.displayImage(QImage{});
     }
 
     bool applyParameters(QString &error) override
@@ -254,9 +254,7 @@ public:
             break;
         case ControlCommand::Stop:
             state = ControlState::Stopped;
-            latestJpeg.clear();
-            hasImage = false;
-            io.displayImage(QImage{});
+            clearFrames();
             break;
         }
         if (!connected)
@@ -268,7 +266,7 @@ public:
             return;
         }
         if (state == ControlState::Running && ownsScript
-            && (waitingForScript || (!hasImage && parameters.value("frameMode") != "off")))
+            && (waitingForScript || (!hasImage && imageOutputEnabled())))
             startupClock.start();
         reportCaptureState();
         if (!expected)
@@ -277,12 +275,30 @@ public:
 
     std::optional<Packet> currentOutput(const QString &port) const override
     {
+        if (port == imagePort && !latestImage.isNull())
+            return Packet{latestImage};
         if (port == jpegPort && !latestJpeg.isEmpty())
             return Packet{latestJpeg};
         return std::nullopt;
     }
 
 private:
+    bool imageOutputEnabled() const
+    {
+        return parameters.value(openMvFrameMode) != "off";
+    }
+
+    void clearFrames()
+    {
+        latestImage = {};
+        latestJpeg.clear();
+        hasImage = false;
+        if (io.clearOutput) {
+            io.clearOutput(imagePort);
+            io.clearOutput(jpegPort);
+        }
+    }
+
     CaptureConfiguration captureConfiguration(QString &error) const
     {
         return {openMvCaptureScript(parameters, error), parameters.value("warmUp").toInt(300)};
@@ -292,16 +308,12 @@ private:
     {
         if (!connected || !captureStarted || failed)
             return;
-        const auto mode = parameters.value("frameMode");
-        if (previous.value("frameMode") != mode) {
-            if (mode == "output" || mode == "off")
-                io.displayImage(QImage{});
-            if (mode == "preview" || mode == "off")
-                latestJpeg.clear();
-            if (mode == "off" || previous.value("frameMode") == "off")
-                hasImage = false;
-            if (mode == "off" && startupClock.isValid() && !waitingForScript)
-                confirmCapture();
+        if (previous.value(openMvFrameMode) != parameters.value(openMvFrameMode)) {
+            if (!imageOutputEnabled()) {
+                clearFrames();
+                if (startupClock.isValid() && !waitingForScript)
+                    confirmCapture();
+            }
             reportCaptureState();
             if (!expected)
                 schedulePoll();
@@ -426,11 +438,11 @@ private:
         }
         case Command::FrameData:
             shortFrames = 0;
-            if (parameters.value("frameMode") != "off"
+            if (imageOutputEnabled()
                 && (configurationPhase == ConfigurationPhase::Starting
                     || (configurationPhase == ConfigurationPhase::Idle
                         && (state == ControlState::Running || startupClock.isValid()))))
-                presentFrame(data);
+                publishFrame(data);
             request(Command::OutputSize, 4);
             break;
         case Command::OutputSize: {
@@ -450,7 +462,7 @@ private:
                 startupOutput.append(data);
                 if (waitingForScript && startupOutput.contains(captureReadyMessage)) {
                     waitingForScript = false;
-                    if (parameters.value("frameMode") == "off")
+                    if (!imageOutputEnabled())
                         confirmCapture();
                     startupOutput.clear();
                     reportCaptureState();
@@ -475,7 +487,7 @@ private:
 
     void startCapture()
     {
-        if (!setFramebuffer(parameters.value("frameMode") != "off")) {
+        if (!setFramebuffer(imageOutputEnabled())) {
             fail("无法设置 OpenMV 图像缓冲区。");
             return;
         }
@@ -500,6 +512,7 @@ private:
         waitingForScript = false;
         hasImage = false;
         latestJpeg.clear();
+        latestImage = {};
         startupOutput.clear();
         startupClock.invalidate();
         shortFrames = 0;
@@ -551,7 +564,7 @@ private:
         restartCapture();
     }
 
-    void presentFrame(const QByteArray &data)
+    void publishFrame(const QByteArray &data)
     {
         QBuffer buffer;
         buffer.setData(data);
@@ -569,13 +582,10 @@ private:
             return;
         }
         hasImage = true;
-        const QJsonValue mode = parameters.value("frameMode");
-        if (mode != "output")
-            io.displayImage(image);
-        if (mode != "preview") {
-            latestJpeg = data;
-            io.publish(jpegPort, data);
-        }
+        latestImage = image;
+        latestJpeg = data;
+        io.publish(imagePort, image);
+        io.publish(jpegPort, data);
         reportCaptureState();
     }
 
@@ -590,7 +600,7 @@ private:
             status = "采集已暂停";
         else if (state == ControlState::Stopped)
             status = captureStarted ? "采集已停止" : "相机已连接 · 等待启动";
-        else if (parameters.value("frameMode") == "off")
+        else if (!imageOutputEnabled())
             status = QString("%1 · %2").arg(firmware, startupClock.isValid() ? "正在启动脚本" : "图像流已关闭");
         else if (!hasImage)
             status = QString("%1 · 正在等待图像").arg(firmware);
@@ -612,7 +622,7 @@ private:
         }
         if (!captureStarted)
             return;
-        if (!waitingForScript && !setFramebuffer(parameters.value("frameMode") != "off")) {
+        if (!waitingForScript && !setFramebuffer(imageOutputEnabled())) {
             fail("无法设置 OpenMV 图像缓冲区。");
             return;
         }
@@ -662,6 +672,7 @@ private:
     ConfigurationPhase configurationPhase = ConfigurationPhase::Idle;
     QString configurationError;
     QByteArray latestJpeg;
+    QImage latestImage;
     QSize frameSize;
     QString firmware;
     quint64 connectionSession = 0;
@@ -688,16 +699,15 @@ bool isOpenMvPort(const QSerialPortInfo &port)
 ModuleDefinition openMvDefinition()
 {
     ModuleDefinition definition{
-        "openmv", "OpenMV4 Cam H7 Plus", "通过 USB 预览相机图像并输出 JPEG 帧和脚本打印内容。",
+        openMvType, "OpenMV4 Cam H7 Plus", "通过 USB 控制相机，输出图像帧、JPEG 字节和脚本打印内容。",
         {{controlPort, "控制", DataType::Control}},
-        {{jpegPort, "JPEG 帧", DataType::Bytes}, {stdoutPort, "脚本输出", DataType::Bytes}},
+        {{imagePort, "图像", DataType::Image}, {jpegPort, "JPEG 帧", DataType::Bytes}, {stdoutPort, "脚本输出", DataType::Bytes}},
         openMvParameters(),
         [](ModuleCallbacks callbacks) -> std::unique_ptr<Module> {
             return std::make_unique<OpenMvCamera>(std::move(callbacks));
         },
     };
     definition.manualOpen = true;
-    definition.displaysImage = true;
     definition.closedStatus = "相机未连接";
     return definition;
 }

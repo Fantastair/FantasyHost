@@ -1,13 +1,17 @@
 #include "graph.h"
+#include "imageviewer.h"
+#include "openmv.h"
 #include "scope.h"
 
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMultiHash>
+#include <QRectF>
 #include <QSaveFile>
 #include <QSet>
 #include <cmath>
+#include <algorithm>
 
 namespace {
 QString uuidText(const QUuid &id) { return id.toString(QUuid::WithoutBraces); }
@@ -41,6 +45,26 @@ bool validScopeSize(QSizeF size)
 {
     return size.width() >= Graph::minScopeWidth && size.width() <= Graph::maxScopeSize
         && size.height() >= Graph::minScopeHeight && size.height() <= Graph::maxScopeSize;
+}
+
+QPointF migratedViewerPosition(const Graph &graph, const Node &camera, QSizeF size)
+{
+    constexpr double distance = 280;
+    const double x = camera.position.x() + distance <= Graph::nodePositionLimit
+        ? camera.position.x() + distance : camera.position.x() - size.width() - 46;
+    const double yStep = (size.height() + 32) * (camera.position.y() > 0 ? -1 : 1);
+    QPointF position(x, camera.position.y());
+    while (std::abs(position.y()) <= Graph::nodePositionLimit) {
+        const QRectF candidate = QRectF(position, size).adjusted(-12, -12, 12, 12);
+        const bool overlaps = std::any_of(graph.nodes().cbegin(), graph.nodes().cend(), [&](const Node &node) {
+            const QSizeF footprint = node.customSize.isValid() ? node.customSize : QSizeF(488, 353);
+            return node.id != camera.id && candidate.intersects(QRectF(node.position, footprint));
+        });
+        if (!overlaps)
+            return position;
+        position.ry() += yStep;
+    }
+    return {x, camera.position.y()};
 }
 }
 
@@ -135,13 +159,16 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
         return "请连接一个输出端口和一个输入端口。";
     const bool scalarInput = input->type == DataType::Any && (output->type == DataType::Bytes || output->type == DataType::Number);
     const bool singleToBundle = input->type == DataType::Waveform && output->type == DataType::WaveformChannel;
-    if (output->type != input->type && !scalarInput && !singleToBundle) {
+    const bool imageInput = input->type == DataType::ImageOrBytes && (output->type == DataType::Image || output->type == DataType::Bytes);
+    if (output->type != input->type && !scalarInput && !singleToBundle && !imageInput) {
         if (input->type == DataType::Control || output->type == DataType::Control)
             return "控制信号需要连接控制输出与控制输入。";
         if (input->type == DataType::Waveform)
             return "该输入只接受「视口波形」：请接到波形记录器的视口波形输出或前一个滤波器的输出。";
         if (output->type == DataType::Waveform)
             return "「视口波形」只能接到频谱分析仪的波形输入，或下一个滤波器。";
+        if (input->type == DataType::ImageOrBytes)
+            return "图形查看器接受图像帧或图片字节。";
         return "端口的数据类型不匹配。";
     }
     if (from.node == to.node)
@@ -247,6 +274,7 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
     }
 
     Graph candidate;
+    QMap<QUuid, QSizeF> legacyCameraPreviews;
     for (const QJsonValue &entry : root.value("nodes").toArray()) {
         const QJsonObject object = entry.toObject();
         const QUuid id(object.value("id").toString());
@@ -265,7 +293,12 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
             return false;
         }
         QJsonObject parameters = defaultParameters(*definition);
-        const QJsonObject values = object.value("parameters").toObject();
+        QJsonObject values = object.value("parameters").toObject();
+        const bool camera = type == openMvType;
+        const QJsonValue oldFrameMode = values.value(openMvFrameMode);
+        const bool legacyPreview = camera && (oldFrameMode.isUndefined() || oldFrameMode == "both" || oldFrameMode == "preview");
+        if (legacyPreview || (camera && oldFrameMode == "output"))
+            values.insert(openMvFrameMode, "on");
         for (auto it = values.constBegin(); it != values.constEnd(); ++it) {
             const auto *parameter = parameterDefinition(*definition, it.key());
             if (!parameter || !acceptsParameter(*parameter, it.value())) {
@@ -280,12 +313,14 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         if (!layoutSize.isUndefined()) {
             const QJsonObject dimensions = layoutSize.toObject();
             size = {dimensions.value("width").toDouble(), dimensions.value("height").toDouble()};
-            if (!definition->resizable() || !validScopeSize(size)) {
+            if ((!definition->resizable() && !camera) || !validScopeSize(size)) {
                 error = QString("模块 %1 的画布尺寸无效。").arg(definition->name);
                 return false;
             }
         }
-        candidate.nodes_.insert(id, Node{id, type, {x.toDouble(), y.toDouble()}, parameters, size});
+        if (legacyPreview)
+            legacyCameraPreviews.insert(id, size);
+        candidate.nodes_.insert(id, Node{id, type, {x.toDouble(), y.toDouble()}, parameters, camera ? QSizeF{} : size});
     }
 
     for (const QJsonValue &entry : root.value("connections").toArray()) {
@@ -301,6 +336,14 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         if (!error.isEmpty())
             return false;
         candidate.connections_.insert(id, Connection{id, from, to});
+    }
+    for (auto preview = legacyCameraPreviews.cbegin(); preview != legacyCameraPreviews.cend(); ++preview) {
+        const QSizeF size = preview.value().isValid() ? preview.value() : imageViewerDefaultSize;
+        const QUuid viewer = candidate.addNode(imageViewerType, migratedViewerPosition(candidate, *candidate.node(preview.key()), size));
+        if (preview.value().isValid())
+            candidate.resizeNode(viewer, size);
+        if (candidate.connect({preview.key(), imagePort}, {viewer, imagePort}, nullptr, error).isNull())
+            return false;
     }
     graph = std::move(candidate);
     return true;

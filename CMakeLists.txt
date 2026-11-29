@@ -14,6 +14,7 @@ qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE
     src/modules.cpp src/modules.h
     src/openmv.cpp src/openmv.h
     src/openmvsettings.cpp
+    src/imageviewer.cpp src/imageviewer.h
     src/filter.cpp src/filter.h
     src/textdisplay.cpp src/textdisplay.h
     src/runner.cpp src/runner.h

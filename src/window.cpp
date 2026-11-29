@@ -1,6 +1,7 @@
 #include "window.h"
 
 #include "canvas.h"
+#include "imageviewer.h"
 #include "openmv.h"
 #include "scope.h"
 #include "waveform.h"
@@ -58,7 +59,8 @@ const QString appearanceSetting = "view/appearance";
 constexpr qsizetype serialPreviewLimit = 16 * 1024;
 const QMap<QString, WorkspaceIcon> moduleIcons{
     {"control", WorkspaceIcon::Control},
-    {"serial", WorkspaceIcon::Serial}, {"openmv", WorkspaceIcon::Camera}, {"scope", WorkspaceIcon::Waveform},
+    {"serial", WorkspaceIcon::Serial}, {openMvType, WorkspaceIcon::Camera}, {imageViewerType, WorkspaceIcon::Image},
+    {"scope", WorkspaceIcon::Waveform},
     {"recorder", WorkspaceIcon::Recorder}, {"text", WorkspaceIcon::Text},
     {"spectrum", WorkspaceIcon::Spectrum},
     {"filter", WorkspaceIcon::Filter},

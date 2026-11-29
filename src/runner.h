@@ -57,7 +57,7 @@ private:
     void add(const Node &node);
     void publish(const QUuid &id, const QString &output, const Packet &packet);
     void resetInput(const Endpoint &target);
-    void resetOutputs(const QUuid &source);
+    void resetOutputs(const QUuid &source, const QString &output = {});
     void setStatus(const QUuid &id, const QString &status);
     void fail(const QUuid &id, const QString &message);
 

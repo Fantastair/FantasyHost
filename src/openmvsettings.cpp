@@ -63,8 +63,7 @@ QList<ParameterDefinition> openMvParameters()
         choice("source", "采集来源", "builtin", {{"builtin", "内置采集脚本"}, {"existing", "板载脚本"}}),
         choice("startMode", "连接后", "auto", {{"auto", "立即采集"}, {"control", "等待启动信号"}}),
         number("pollInterval", "USB 轮询间隔 (ms)", 33, 1, 2000, {}, 0, true),
-        choice("frameMode", "图像流", "both", {{"both", "预览和输出"}, {"preview", "仅预览"},
-            {"output", "仅端口输出"}, {"off", "关闭图像流"}}, {}, true),
+        choice(openMvFrameMode, "图像输出", "on", switchChoices, {}, true),
         choice("scriptOutput", "脚本输出", "on", switchChoices, {}, true),
 
         choice("pixformat", "传感器像素格式", "RGB565", {{"RGB565", "RGB565 彩色"},
@@ -132,7 +131,7 @@ bool openMvParameterVisible(const ParameterDefinition &parameter, const QJsonObj
     if (id == "jpegQuality")
         return format == "JPEG";
     if (id == "previewJpegQuality")
-        return format != "JPEG" && settings.value("frameMode") != "off";
+        return format != "JPEG" && settings.value(openMvFrameMode) != "off";
     if (id == "transpose")
         return format != "JPEG" && format != "YUV422";
     if (id.startsWith("crop"))

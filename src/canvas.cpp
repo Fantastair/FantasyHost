@@ -1,4 +1,5 @@
 #include "canvas.h"
+#include "imageviewer.h"
 #include "scope.h"
 #include "spectrum.h"
 #include "waveform.h"
@@ -71,7 +72,7 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
         if (definition.displaysSpectrum)
             return {436, 277};
         if (definition.displaysImage)
-            return {360, 353};
+            return imageViewerDefaultSize;
         return definition.recordsWaveform ? QSizeF(488, 317) : QSizeF(352, 248);
     }
     if (definition.displaysText)
@@ -84,6 +85,8 @@ QColor portColor(DataType type, const ThemeColors &colors, const QString &id)
 {
     if (type == DataType::Control)
         return colors.control;
+    if (type == DataType::Image || type == DataType::ImageOrBytes)
+        return colors.image;
     if (type == DataType::WaveformChannel && channelPortIndex(id) >= 0)
         return waveformChannelColor(channelPortIndex(id), colors);
     if (type == DataType::Any || type == DataType::Waveform)
@@ -687,7 +690,7 @@ private:
         }
         painter.setPen(failed ? colors.error : colors.muted);
         const QRectF footer = card().adjusted(14, preview.bottom() + 3, -25, -5);
-        const QString status = shownStatus.isEmpty() ? definition.closedStatus : shownStatus;
+        const QString status = shownStatus.isEmpty() ? QString("等待输入") : shownStatus;
         painter.drawText(footer, Qt::AlignLeft | Qt::AlignVCenter,
                          painter.fontMetrics().elidedText(status, Qt::ElideRight, footer.width()));
     }

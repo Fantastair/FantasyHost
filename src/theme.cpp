@@ -12,14 +12,14 @@ const ThemeColors &themeColors(bool dark)
         QColor("#afbdd0"), QColor("#1d293b"), QColor("#4f6076"), QColor("#6d7d91"),
         QColor("#2855b5"), QColor("#ffffff"), QColor("#21489d"), QColor("#eaf0f8"),
         QColor("#e4edff"), QColor("#177971"), QColor("#92530d"), QColor("#b23541"),
-        QColor("#f1f6fa"), QColor(28, 49, 78, 18), QColor("#6c4aa6"),
+        QColor("#f1f6fa"), QColor(28, 49, 78, 18), QColor("#6c4aa6"), QColor("#a43b73"),
     };
     static const ThemeColors darkColors{
         QColor("#1c2532"), QColor("#131c28"), QColor("#232f40"), QColor("#38485d"),
         QColor("#42536b"), QColor("#e8eff9"), QColor("#afbed2"), QColor("#91a2b9"),
         QColor("#a0bfff"), QColor("#142749"), QColor("#b7ccff"), QColor("#2a384b"),
         QColor("#2c4061"), QColor("#75d6cb"), QColor("#eec188"), QColor("#ffabb1"),
-        QColor("#172333"), QColor(0, 0, 0, 54), QColor("#c6a8f2"),
+        QColor("#172333"), QColor(0, 0, 0, 54), QColor("#c6a8f2"), QColor("#f0a9d1"),
     };
     return dark ? darkColors : light;
 }
@@ -226,6 +226,11 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
     case WorkspaceIcon::Camera:
         p.drawRoundedRect(QRectF(2, 5, 14, 10), 2, 2);
         p.drawEllipse(QPointF(9, 10), 3, 3);
+        break;
+    case WorkspaceIcon::Image:
+        p.drawRoundedRect(QRectF(2, 3, 14, 12), 2, 2);
+        p.drawEllipse(QPointF(12, 7), 1, 1);
+        polyline({{4, 12}, {7, 8}, {10, 12}, {12, 10}, {14, 12}});
         break;
     case WorkspaceIcon::Waveform:
         p.drawRoundedRect(QRectF(2, 3, 14, 12), 2, 2);

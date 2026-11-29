@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QImage>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -11,18 +12,18 @@
 #include <variant>
 
 class WaveformViewport;
-class QImage;
 struct SpectrumFrame;
 
-enum class DataType { Bytes, Number, Waveform, WaveformChannel, Any, Control };
+enum class DataType { Bytes, Number, Waveform, WaveformChannel, Any, Control, Image, ImageOrBytes };
 enum class ParameterKind { Number, SerialPort, Choice, TextTemplate };
 enum class ControlCommand { Start, Pause, Resume, Stop };
 enum class ControlAction { RunStop, PauseResume };
 enum class ControlState { Stopped, Running, Paused };
 using WaveformPacket = std::shared_ptr<const WaveformViewport>;
-using Packet = std::variant<QByteArray, double, WaveformPacket, ControlCommand>;
+using Packet = std::variant<QByteArray, double, WaveformPacket, ControlCommand, QImage>;
 inline const QString waveformViewportPort = QStringLiteral("viewport");
 inline const QString controlPort = QStringLiteral("control");
+inline const QString imagePort = QStringLiteral("image");
 QString channelPortId(int channel);
 int channelPortIndex(const QString &id);
 bool hasPauseControl(const QJsonObject &parameters);
@@ -65,6 +66,7 @@ struct ModuleCallbacks {
     std::function<void(const QString &)> displayText;
     std::function<void(const SpectrumFrame &)> displaySpectrum;
     std::function<void(const QImage &)> displayImage;
+    std::function<void(const QString &)> clearOutput;
 };
 
 class Module {

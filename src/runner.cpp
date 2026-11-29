@@ -2,7 +2,6 @@
 #include "spectrum.h"
 #include "waveform.h"
 
-#include <QImage>
 #include <QSet>
 #include <QTimer>
 
@@ -77,6 +76,7 @@ void GraphRunner::add(const Node &node)
         [this, id](const QString &text) { Q_EMIT textReceived(id, text); },
         [this, id](const SpectrumFrame &frame) { Q_EMIT spectrumReceived(id, frame); },
         [this, id](const QImage &image) { Q_EMIT imageReceived(id, image); },
+        [this, id](const QString &output) { resetOutputs(id, output); },
     });
     setStatus(id, definition.manualOpen ? definition.closedStatus : QString("等待输入"));
     module->setParameters(node.parameters);
@@ -235,11 +235,13 @@ void GraphRunner::resetInput(const Endpoint &target)
         found->second.module->resetInput(target.port);
 }
 
-void GraphRunner::resetOutputs(const QUuid &source)
+void GraphRunner::resetOutputs(const QUuid &source, const QString &output)
 {
     const auto range = routes.equal_range(source);
-    for (auto route = range.first; route != range.second; ++route)
-        resetInput(route->to);
+    for (auto route = range.first; route != range.second; ++route) {
+        if (output.isEmpty() || route->from.port == output)
+            resetInput(route->to);
+    }
 }
 
 void GraphRunner::setStatus(const QUuid &id, const QString &status)

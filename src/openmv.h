@@ -4,6 +4,9 @@
 
 class QSerialPortInfo;
 
+inline const QString openMvType = QStringLiteral("openmv");
+inline const QString openMvFrameMode = QStringLiteral("frameMode");
+
 bool isOpenMvPort(const QSerialPortInfo &port);
 ModuleDefinition openMvDefinition();
 QList<ParameterDefinition> openMvParameters();

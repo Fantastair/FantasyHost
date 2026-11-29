@@ -27,11 +27,12 @@ struct ThemeColors {
     QColor plot;
     QColor shadow;
     QColor control;
+    QColor image;
 };
 
 enum class WorkspaceIcon {
     New, Open, Save, Fit, Float, Close, Minimize, Maximize, Restore,
-    Serial, Camera, Waveform, Recorder, Spectrum, Filter, Text, Control, Play, Pause, Stop,
+    Serial, Camera, Image, Waveform, Recorder, Spectrum, Filter, Text, Control, Play, Pause, Stop,
 };
 
 const ThemeColors &themeColors(bool dark);
