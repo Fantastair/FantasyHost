@@ -22,7 +22,10 @@ enum class Command : quint8 {
     FirmwareVersion = 0x80, FrameInfo = 0x81, FrameData = 0x82, BoardInfo = 0x83,
     ScriptRunning = 0x87, OutputSize = 0x8e, OutputData = 0x8f,
 };
-enum class ConfigurationPhase { Idle, Queued, WaitingForStop, Starting };
+enum class CapturePhase {
+    Idle, CheckingBoardScript, StoppingBoardScript,
+    ConfigurationQueued, StoppingForConfiguration, StartingConfiguration,
+};
 
 struct CaptureConfiguration {
     QByteArray script;
@@ -44,8 +47,9 @@ constexpr int minimumStartupTimeoutMs = 5000;
 constexpr int responseTimeoutMs = 2500;
 constexpr int frameStallTimeoutMs = 500;
 constexpr int maxConsecutiveShortFrames = 12;
-constexpr int restartTimeoutMs = 5000;
+constexpr int scriptStopTimeoutMs = 5000;
 constexpr int scriptStartupDelayMs = 350;
+constexpr int boardPreviewStatusIntervalMs = 2500;
 constexpr int debugBaud = 921600;
 constexpr int dataBaud = 115200;
 constexpr int ledTimeoutMs = 3000;
@@ -141,10 +145,9 @@ public:
                 fail(QString("OpenMV 串口错误：%1").arg(serial.errorString()));
         });
         QObject::connect(&responseTimer, &QTimer::timeout, &serial, [this] {
-            if (configurationPhase == ConfigurationPhase::WaitingForStop && response.isEmpty()
-                && !restartClock.hasExpired(restartTimeoutMs)) {
+            if (command == Command::ScriptRunning && stoppingScript() && response.isEmpty()) {
                 expected = 0;
-                pollTimer.start(100);
+                waitForScriptStop(true);
                 return;
             }
             if (command == Command::FrameData && !response.isEmpty()
@@ -266,11 +269,13 @@ public:
         capture = {};
         nextCapture = {};
         previousCapture.reset();
-        configurationPhase = ConfigurationPhase::Idle;
+        capturePhase = CapturePhase::Idle;
         configurationError.clear();
         latestJpeg.clear();
         latestImage = {};
+        clearBoardPreviewStatus();
         startupClock.invalidate();
+        scriptStopClock.invalidate();
         state = ControlState::Stopped;
         framebufferEnabled = false;
         connected = false;
@@ -295,7 +300,7 @@ public:
             error = "内置采集模式才可应用相机设置。";
             return false;
         }
-        if (failed || configurationPhase != ConfigurationPhase::Idle || startupClock.isValid()) {
+        if (failed || capturePhase != CapturePhase::Idle || startupClock.isValid()) {
             error = "相机正在启动或应用设置，请稍候。";
             return false;
         }
@@ -311,7 +316,7 @@ public:
         }
         previousCapture = capture;
         nextCapture = std::move(updated);
-        configurationPhase = ConfigurationPhase::Queued;
+        capturePhase = CapturePhase::ConfigurationQueued;
         reportCaptureState();
         if (!expected)
             schedulePoll();
@@ -364,10 +369,10 @@ public:
         }
         if (!connected)
             return;
-        if (configurationPhase != ConfigurationPhase::Idle)
+        if (capturePhase != CapturePhase::Idle)
             return;
         if (state == ControlState::Running && !captureStarted) {
-            startCapture();
+            beginCapture();
             return;
         }
         if (state == ControlState::Running && ownsScript
@@ -400,6 +405,11 @@ public:
     }
 
 private:
+    bool stoppingScript() const
+    {
+        return capturePhase == CapturePhase::StoppingBoardScript || capturePhase == CapturePhase::StoppingForConfiguration;
+    }
+
     bool imageOutputEnabled() const
     {
         return parameters.value(openMvFrameMode) != "off";
@@ -410,10 +420,18 @@ private:
         latestImage = {};
         latestJpeg.clear();
         hasImage = false;
+        clearBoardPreviewStatus();
         if (io.clearOutput) {
             io.clearOutput(imagePort);
             io.clearOutput(jpegPort);
         }
+    }
+
+    void clearBoardPreviewStatus()
+    {
+        boardPreviewWait.invalidate();
+        boardStatusChecked.invalidate();
+        boardScriptRunning.reset();
     }
 
     CaptureConfiguration captureConfiguration(QString &error) const
@@ -529,22 +547,38 @@ private:
                 fail("连接的设备不是 OpenMV Cam H7 Plus。");
                 return;
             }
-            if (parameters.value(cameraSource) == "builtin")
-                request(Command::ScriptRunning, 4);
-            else
-                finishHandshake();
+            finishHandshake();
             break;
         case Command::ScriptRunning:
-            if (configurationPhase == ConfigurationPhase::WaitingForStop)
+            if (stoppingScript()) {
                 waitForScriptStop(readWord(data) != 0);
-            else if (readWord(data))
-                fail("OpenMV 已在运行脚本。请选择「板载脚本」模式或先停止该脚本。");
-            else
-                finishHandshake();
+            } else if (capturePhase == CapturePhase::Idle) {
+                boardScriptRunning = readWord(data) != 0;
+                reportCaptureState();
+                request(Command::OutputSize, 4);
+            } else if (state == ControlState::Running && readWord(data)) {
+                stopScript(CapturePhase::StoppingBoardScript);
+            } else {
+                capturePhase = CapturePhase::Idle;
+                if (state == ControlState::Running)
+                    startCapture();
+                else
+                    reportCaptureState();
+            }
             break;
         case Command::FrameInfo: {
             const quint32 width = readWord(data);
             if (!width) {
+                if (capture.script.isEmpty() && state == ControlState::Running && imageOutputEnabled()) {
+                    if (!boardPreviewWait.isValid())
+                        boardPreviewWait.start();
+                    if (boardPreviewWait.hasExpired(boardPreviewStatusIntervalMs)
+                        && (!boardStatusChecked.isValid() || boardStatusChecked.hasExpired(boardPreviewStatusIntervalMs))) {
+                        boardStatusChecked.start();
+                        request(Command::ScriptRunning, 4);
+                        break;
+                    }
+                }
                 request(Command::OutputSize, 4);
                 return;
             }
@@ -561,8 +595,8 @@ private:
         case Command::FrameData:
             shortFrames = 0;
             if (imageOutputEnabled()
-                && (configurationPhase == ConfigurationPhase::Starting
-                    || (configurationPhase == ConfigurationPhase::Idle
+                && (capturePhase == CapturePhase::StartingConfiguration
+                    || (capturePhase == CapturePhase::Idle
                         && (state == ControlState::Running || startupClock.isValid()))))
                 publishFrame(data);
             request(Command::OutputSize, 4);
@@ -602,9 +636,20 @@ private:
     {
         connected = true;
         if (state == ControlState::Running)
-            startCapture();
+            beginCapture();
         else
             reportCaptureState();
+    }
+
+    void beginCapture()
+    {
+        if (capture.script.isEmpty()) {
+            startCapture();
+            return;
+        }
+        capturePhase = CapturePhase::CheckingBoardScript;
+        reportCaptureState();
+        request(Command::ScriptRunning, 4);
     }
 
     void startCapture()
@@ -632,7 +677,6 @@ private:
 
     void restartCapture()
     {
-        configurationPhase = ConfigurationPhase::WaitingForStop;
         captureStarted = false;
         waitingForScript = false;
         hasImage = false;
@@ -641,27 +685,46 @@ private:
         startupOutput.clear();
         startupClock.invalidate();
         shortFrames = 0;
+        stopScript(CapturePhase::StoppingForConfiguration);
+    }
+
+    void stopScript(CapturePhase phase)
+    {
+        capturePhase = phase;
         if (!setFramebuffer(false) || !writeCommand(Command::StopScript, 0) || !flushWrites()) {
-            fail("无法停止 OpenMV 内置采集脚本。");
+            fail(phase == CapturePhase::StoppingBoardScript ? "无法停止 OpenMV 板载脚本。"
+                                                           : "无法停止 OpenMV 内置采集脚本。");
             return;
         }
-        restartClock.start();
+        scriptStopClock.start();
+        reportCaptureState();
+        // Stopping main.py can trigger a firmware soft reboot before USBDBG will reply again.
         pollTimer.start(250);
     }
 
     void waitForScriptStop(bool running)
     {
         if (running) {
-            if (restartClock.hasExpired(restartTimeoutMs))
-                fail("OpenMV 内置采集脚本停止超时。");
+            if (scriptStopClock.hasExpired(scriptStopTimeoutMs))
+                fail(capturePhase == CapturePhase::StoppingBoardScript ? "OpenMV 板载脚本停止超时。"
+                                                                       : "OpenMV 内置采集脚本停止超时。");
             else
                 pollTimer.start(100);
             return;
         }
+        scriptStopClock.invalidate();
         ownsScript = false;
+        if (capturePhase == CapturePhase::StoppingBoardScript) {
+            capturePhase = CapturePhase::Idle;
+            if (state == ControlState::Running)
+                startCapture();
+            else
+                reportCaptureState();
+            return;
+        }
         capture = std::move(nextCapture);
         nextCapture = {};
-        configurationPhase = ConfigurationPhase::Starting;
+        capturePhase = CapturePhase::StartingConfiguration;
         startCapture();
     }
 
@@ -669,22 +732,22 @@ private:
     {
         startupClock.invalidate();
         startupOutput.clear();
-        if (configurationPhase == ConfigurationPhase::Starting) {
-            configurationPhase = ConfigurationPhase::Idle;
+        if (capturePhase == CapturePhase::StartingConfiguration) {
+            capturePhase = CapturePhase::Idle;
             previousCapture.reset();
         }
     }
 
     void rejectCapture(const QString &error)
     {
-        if (configurationPhase != ConfigurationPhase::Starting || !previousCapture) {
+        if (capturePhase != CapturePhase::StartingConfiguration || !previousCapture) {
             fail(error);
             return;
         }
         configurationError = error;
         nextCapture = std::move(*previousCapture);
         previousCapture.reset();
-        configurationPhase = ConfigurationPhase::Queued;
+        capturePhase = CapturePhase::ConfigurationQueued;
         reportCaptureState();
         restartCapture();
     }
@@ -707,6 +770,7 @@ private:
             return;
         }
         hasImage = true;
+        clearBoardPreviewStatus();
         latestImage = image;
         latestJpeg = data;
         io.publish(imagePort, image);
@@ -716,7 +780,12 @@ private:
 
     void reportCaptureState()
     {
-        if (configurationPhase != ConfigurationPhase::Idle) {
+        if (capturePhase == CapturePhase::CheckingBoardScript || capturePhase == CapturePhase::StoppingBoardScript) {
+            io.report(capturePhase == CapturePhase::CheckingBoardScript ? "正在检查 OpenMV 脚本状态…"
+                                                                        : "正在停止 OpenMV 板载脚本…");
+            return;
+        }
+        if (capturePhase != CapturePhase::Idle) {
             io.report(configurationError.isEmpty() ? "正在应用相机设置…" : "正在恢复原相机设置…");
             return;
         }
@@ -727,6 +796,9 @@ private:
             status = captureStarted ? "采集已停止" : "相机已连接 · 等待启动";
         else if (!imageOutputEnabled())
             status = QString("%1 · %2").arg(firmware, startupClock.isValid() ? "正在启动脚本" : "图像流已关闭");
+        else if (boardScriptRunning.has_value())
+            status = QString("%1 · %2\n如需接管预览，请断开后改选「内置采集脚本」。")
+                .arg(firmware, *boardScriptRunning ? "板载脚本运行中，暂无预览帧" : "板载脚本未运行，无预览帧");
         else if (!hasImage)
             status = QString("%1 · 正在等待图像").arg(firmware);
         else
@@ -752,7 +824,7 @@ private:
         pollTimer.stop();
         if (failed || ledExchange)
             return;
-        if (configurationPhase == ConfigurationPhase::Queued) {
+        if (capturePhase == CapturePhase::ConfigurationQueued) {
             restartCapture();
             return;
         }
@@ -787,7 +859,7 @@ private:
 
     void poll()
     {
-        if (configurationPhase == ConfigurationPhase::WaitingForStop) {
+        if (stoppingScript()) {
             request(Command::ScriptRunning, 4);
             return;
         }
@@ -921,13 +993,15 @@ private:
     QTimer responseTimer;
     QTimer ledTimer;
     QElapsedTimer startupClock;
-    QElapsedTimer restartClock;
+    QElapsedTimer scriptStopClock;
+    QElapsedTimer boardPreviewWait;
+    QElapsedTimer boardStatusChecked;
     QByteArray response;
     QByteArray startupOutput;
     CaptureConfiguration capture;
     CaptureConfiguration nextCapture;
     std::optional<CaptureConfiguration> previousCapture;
-    ConfigurationPhase configurationPhase = ConfigurationPhase::Idle;
+    CapturePhase capturePhase = CapturePhase::Idle;
     QString configurationError;
     QByteArray latestJpeg;
     QImage latestImage;
@@ -939,6 +1013,7 @@ private:
     std::optional<LedExchange> ledExchange;
     std::optional<int> appliedLights;
     std::optional<int> rejectedLights;
+    std::optional<bool> boardScriptRunning;
     QString ledError;
     quint64 connectionSession = 0;
     int expected = 0;

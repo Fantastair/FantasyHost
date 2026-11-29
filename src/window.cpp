@@ -27,12 +27,13 @@
 #include <QLocale>
 #include <QMenuBar>
 #include <QMessageBox>
-#include <QMouseEvent>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QPointer>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScreen>
 #include <QSerialPortInfo>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -46,16 +47,35 @@
 #include <QToolButton>
 #include <QThread>
 #include <QVBoxLayout>
-#include <QWindow>
+#include <QtMath>
 #include <memory>
 #ifdef Q_OS_WIN
+#include "windowstitlebar.h"
+
 #include <QScopeGuard>
 #include <qt_windows.h>
+#include <dwmapi.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 #endif
 
 namespace {
+QRect boundedWindowGeometry(const QRect &rect)
+{
+    if (!rect.isValid())
+        return rect;
+    for (const QScreen *screen : QGuiApplication::screens()) {
+        if (screen->availableGeometry().intersects(rect))
+            return rect;
+    }
+    const QScreen *primary = QGuiApplication::primaryScreen();
+    if (!primary)
+        return rect;
+    QRect centered = rect;
+    centered.moveCenter(primary->availableGeometry().center());
+    return centered;
+}
+
 void showColor(QPushButton &button, const QColor &color)
 {
     QPixmap swatch(16, 16);
@@ -66,6 +86,11 @@ void showColor(QPushButton &button, const QColor &color)
 
 const QString projectFilter = "FantasyHost 工程 (*.fhgraph)";
 const QString appearanceSetting = "view/appearance";
+const QString windowGeometrySetting = "windowGeometry";
+const QString windowFrameSetting = "windowFrame";
+const QString windowFrameRatioSetting = "windowFrameRatio";
+const QString windowMaximizedSetting = "windowMaximized";
+const QString windowLayoutSetting = "windowLayout";
 constexpr qsizetype serialPreviewLimit = 16 * 1024;
 const QMap<QString, WorkspaceIcon> moduleIcons{
     {"control", WorkspaceIcon::Control},
@@ -77,6 +102,65 @@ const QMap<QString, WorkspaceIcon> moduleIcons{
 };
 
 #ifdef Q_OS_WIN
+// Older Windows SDK headers do not define this documented DWM attribute.
+constexpr DWORD immersiveDarkModeAttribute = 20;
+constexpr DWORD captionColorAttribute = 35;
+
+std::optional<bool> windowsAppUsesDarkTheme()
+{
+    DWORD light = 0;
+    DWORD size = sizeof(light);
+    const auto status = RegGetValueW(HKEY_CURRENT_USER,
+        LR"(Software\Microsoft\Windows\CurrentVersion\Themes\Personalize)", L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD, nullptr, &light, &size);
+    if (status != ERROR_SUCCESS)
+        return std::nullopt;
+    return light == 0;
+}
+
+QRect windowFrameRect(HWND hwnd, bool normal)
+{
+    if (normal) {
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof(placement);
+        if (GetWindowPlacement(hwnd, &placement)) {
+            const RECT &rect = placement.rcNormalPosition;
+            return QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+        }
+    }
+    RECT rect{};
+    if (GetWindowRect(hwnd, &rect))
+        return QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+    return {};
+}
+
+class WindowHeader final : public QWidget {
+public:
+    using QWidget::QWidget;
+
+    void setCaptionBounds(const QRect &bounds)
+    {
+        if (captionBounds != bounds) {
+            captionBounds = bounds;
+            update();
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        if (!captionBounds.isEmpty()) {
+            // Leave the DWM caption buttons visible through the Qt backing store.
+            QPainter painter(this);
+            painter.setCompositionMode(QPainter::CompositionMode_Source);
+            painter.fillRect(captionBounds, Qt::transparent);
+        }
+    }
+
+private:
+    QRect captionBounds;
+};
+
 struct ReleaseComObject {
     void operator()(IUnknown *object) const { object->Release(); }
 };
@@ -230,31 +314,6 @@ protected:
     }
 };
 
-class WindowHeader final : public QWidget {
-public:
-    explicit WindowHeader(QWidget *parent) : QWidget(parent) {}
-
-protected:
-    void mousePressEvent(QMouseEvent *event) override
-    {
-        if (event->button() == Qt::LeftButton && window()->windowHandle() && window()->windowHandle()->startSystemMove()) {
-            event->accept();
-            return;
-        }
-        QWidget::mousePressEvent(event);
-    }
-
-    void mouseDoubleClickEvent(QMouseEvent *event) override
-    {
-        if (event->button() == Qt::LeftButton) {
-            if (window()->isMaximized()) window()->showNormal();
-            else window()->showMaximized();
-            event->accept();
-        } else {
-            QWidget::mouseDoubleClickEvent(event);
-        }
-    }
-};
 }
 
 MainWindow::MainWindow(QWidget *parent)
@@ -327,11 +386,27 @@ MainWindow::MainWindow(QWidget *parent)
         if (appearance == Appearance::System)
             refreshAppearance();
     }, Qt::QueuedConnection);
+#ifdef Q_OS_WIN
+    connect(qApp, &QApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive && appearance == Appearance::System)
+            refreshAppearance();
+    });
+#endif
 
     canvas->rebuild();
     refreshInspector();
     applyAppearancePreference();
     updateTitle();
+#ifdef FANTASYHOST_OPENGL
+    canvas->setOpenGLViewport(true, false);
+#endif
+#ifdef Q_OS_WIN
+    if (headerMenu) {
+        winId();
+        updateNativeFrame();
+    }
+#endif
+    restoreWindowState();
     canvas->setFocus();
     QTimer::singleShot(0, canvas, &Canvas::fitGraph);
 }
@@ -344,7 +419,11 @@ MainWindow::~MainWindow()
 
 void MainWindow::createActions()
 {
+#ifdef Q_OS_WIN
     const bool integrated = QGuiApplication::platformName() == "windows";
+#else
+    const bool integrated = false;
+#endif
     QMenuBar *menu = integrated ? new QMenuBar(this) : menuBar();
     menu->setObjectName("workspaceMenu");
     auto *file = menu->addMenu("工程(&F)");
@@ -400,7 +479,7 @@ void MainWindow::createActions()
     bar->setObjectName("projectToolbar");
     bar->setMovable(false);
     bar->setToolButtonStyle(integrated ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
-    bar->setIconSize(QSize(18, 18));
+    bar->setIconSize(integrated ? QSize(16, 16) : QSize(18, 18));
     actionIcons = {{newAction, WorkspaceIcon::New}, {openAction, WorkspaceIcon::Open},
                    {saveAction, WorkspaceIcon::Save}, {fit, WorkspaceIcon::Fit}};
     newAction->setIconText("新建");
@@ -409,22 +488,27 @@ void MainWindow::createActions()
     bar->addActions({newAction, openAction, saveAction});
     bar->addSeparator();
     bar->addAction(fit);
+#ifdef Q_OS_WIN
     if (integrated)
         createWindowHeader(menu, bar);
+#endif
 }
 
+#ifdef Q_OS_WIN
 void MainWindow::createWindowHeader(QMenuBar *menu, QToolBar *toolbar)
 {
-    setWindowFlag(Qt::FramelessWindowHint);
+    setAttribute(Qt::WA_TranslucentBackground);
+    headerMenu = menu;
+    headerToolbar = toolbar;
     auto *header = new WindowHeader(this);
     header->setObjectName("workspaceHeader");
     header->setAttribute(Qt::WA_StyledBackground);
-    header->setFixedHeight(44);
+    header->setFixedHeight(30);
     auto *layout = new QHBoxLayout(header);
-    layout->setContentsMargins(7, 4, 5, 3);
+    layout->setContentsMargins(7, 1, 5, 1);
     layout->setSpacing(4);
     menu->setNativeMenuBar(false);
-    layout->addWidget(menu);
+    layout->addWidget(menu, 0, Qt::AlignVCenter);
     layout->addWidget(toolbar);
 
     workspaceTitle = new QLabel(header);
@@ -435,97 +519,166 @@ void MainWindow::createWindowHeader(QMenuBar *menu, QToolBar *toolbar)
     workspaceTitle->setAttribute(Qt::WA_TransparentForMouseEvents);
     layout->addWidget(workspaceTitle, 1);
 
-    const auto button = [header, layout](const QString &name, const QString &label) {
-        auto *control = new QToolButton(header);
-        control->setObjectName(name);
-        control->setToolTip(label);
-        control->setAccessibleName(label);
-        control->setIconSize(QSize(16, 16));
-        control->setFixedSize(38, 32);
-        control->setFocusPolicy(Qt::TabFocus);
-        layout->addWidget(control);
-        return control;
-    };
-    auto *minimize = button("windowMinimize", "最小化");
-    maximizeButton = button("windowMaximize", "最大化");
-    auto *close = button("windowClose", "关闭窗口");
-    dockIcons.append({minimize, WorkspaceIcon::Minimize});
-    dockIcons.append({close, WorkspaceIcon::Close});
-    connect(minimize, &QToolButton::clicked, this, &QWidget::showMinimized);
-    connect(maximizeButton, &QToolButton::clicked, this, [this] { isMaximized() ? showNormal() : showMaximized(); });
-    connect(close, &QToolButton::clicked, this, &QWidget::close);
     setMenuWidget(header);
 }
 
-void MainWindow::updateWindowControl()
+void MainWindow::updateNativeFrame()
 {
-    if (maximizeButton) {
-        const bool maximized = isMaximized();
-        const QColor color = themeColors(darkAppearance.value_or(false)).muted;
-        maximizeButton->setIcon(workspaceIcon(maximized ? WorkspaceIcon::Restore : WorkspaceIcon::Maximize, color));
-        maximizeButton->setToolTip(maximized ? "还原窗口" : "最大化");
-        maximizeButton->setAccessibleName(maximizeButton->toolTip());
+    const WId id = internalWinId();
+    if (!headerMenu || !id)
+        return;
+
+    const auto hwnd = reinterpret_cast<HWND>(id);
+    const BOOL dark = darkAppearance.value_or(false);
+    if (id != titleBarWindow) {
+        titleBarWindow = id;
+        windowsTitleBar = WindowsTitleBar::create(id);
     }
+    if (windowsTitleBar) {
+        windowsTitleBar->setTheme(dark);
+        updateCaptionLayout();
+        return;
+    }
+
+    DwmSetWindowAttribute(hwnd, immersiveDarkModeAttribute, &dark, sizeof(dark));
+    const QColor surface = themeColors(dark).surface;
+    const COLORREF captionColor = RGB(surface.red(), surface.green(), surface.blue());
+    DwmSetWindowAttribute(hwnd, captionColorAttribute, &captionColor, sizeof(captionColor));
+    const MARGINS margins{0, 0, qCeil(menuWidget()->height() * devicePixelRatioF()), 0};
+    const WId previousFrame = extendedFrame;
+    extendedFrame = !isFullScreen() && SUCCEEDED(DwmExtendFrameIntoClientArea(hwnd, &margins)) ? id : 0;
+    if (extendedFrame != previousFrame) {
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    updateCaptionLayout();
 }
 
-void MainWindow::changeEvent(QEvent *event)
+void MainWindow::updateCaptionLayout()
 {
-    QMainWindow::changeEvent(event);
-    if (event->type() == QEvent::WindowStateChange)
-        updateWindowControl();
+    auto *header = static_cast<WindowHeader *>(menuWidget());
+    if (!header)
+        return;
+    if (windowsTitleBar) {
+        const auto metrics = windowsTitleBar->updateLayout();
+        const qreal scale = devicePixelRatioF();
+        header->setFixedHeight(qCeil(metrics.height / scale));
+        header->layout()->setContentsMargins(qCeil(metrics.leftInset / scale) + 7, 1,
+                                              qCeil(metrics.rightInset / scale) + 4, 1);
+        header->setCaptionBounds({});
+        header->layout()->activate();
+
+        const QRect interactive = headerMenu->geometry().united(headerToolbar->geometry());
+        const QPoint origin = header->mapTo(this, QPoint());
+        const int left = qCeil((origin.x() + interactive.left()) * scale);
+        const int right = qCeil((origin.x() + interactive.right() + 1) * scale);
+        const int dragRight = qFloor((origin.x() + header->width()) * scale) - metrics.rightInset;
+        const int top = qCeil(origin.y() * scale);
+        windowsTitleBar->setDragRegions(QRect(metrics.leftInset, top, left - metrics.leftInset, metrics.height),
+                                         QRect(right, top, dragRight - right, metrics.height));
+        return;
+    }
+    int overhang = 0;
+    if (isMaximized() && extendedFrame) {
+        const auto hwnd = reinterpret_cast<HWND>(extendedFrame);
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        POINT origin{};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)
+            && ClientToScreen(hwnd, &origin))
+            overhang = qMax(0L, monitor.rcWork.top - origin.y);
+    }
+    const int extra = qRound(overhang / devicePixelRatioF());
+
+    int reserved = 0;
+    int caption = 30;
+    QRect hole;
+    if (extendedFrame && !isMinimized()) {
+        const auto hwnd = reinterpret_cast<HWND>(extendedFrame);
+        RECT buttons{}, frame{}, client{};
+        POINT origin{};
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, &buttons, sizeof(buttons)))
+            && buttons.right > buttons.left && GetWindowRect(hwnd, &frame) && GetClientRect(hwnd, &client)
+            && ClientToScreen(hwnd, &origin)) {
+            const int width = qMax(0L, origin.x + client.right - frame.left - buttons.left);
+            reserved = qCeil(width / devicePixelRatioF());
+            caption = qCeil((buttons.bottom - buttons.top) / devicePixelRatioF());
+            hole = QRect(header->width() - reserved, extra, reserved, caption);
+        }
+    }
+    header->setFixedHeight(caption + extra + 1);
+    header->layout()->setContentsMargins(7, extra + 1, reserved + 4, 1);
+    header->setCaptionBounds(hole);
 }
 
-#ifdef Q_OS_WIN
 bool MainWindow::event(QEvent *event)
 {
     const bool handled = QMainWindow::event(event);
-    if (event->type() == QEvent::WinIdChange && maximizeButton && internalWinId()) {
-        QTimer::singleShot(0, this, [this] {
-            const auto hwnd = reinterpret_cast<HWND>(internalWinId());
-            if (!hwnd)
-                return;
-            const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            if (!(style & WS_THICKFRAME)) {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME);
-                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        });
+    if (event->type() == QEvent::WinIdChange && !internalWinId()) {
+        windowsTitleBar.reset();
+        titleBarWindow = 0;
+        extendedFrame = 0;
     }
+    if (event->type() == QEvent::WindowStateChange && pendingFrame.isValid() && !isMaximized())
+        QTimer::singleShot(0, this, &MainWindow::applyPendingWindowState);
+    if (headerMenu && (event->type() == QEvent::WinIdChange || event->type() == QEvent::Show
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+                       || event->type() == QEvent::DevicePixelRatioChange
+#endif
+                       || event->type() == QEvent::WindowStateChange))
+        QTimer::singleShot(0, this, &MainWindow::updateNativeFrame);
+    else if (headerMenu && event->type() == QEvent::Resize)
+        QTimer::singleShot(0, this, &MainWindow::updateCaptionLayout);
     return handled;
 }
 
 bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
 {
-    const auto *event = static_cast<MSG *>(message);
-    if (maximizeButton && event->message == WM_NCCALCSIZE) {
+    const auto &msg = *static_cast<MSG *>(message);
+    if (appearance == Appearance::System && (msg.message == WM_SETTINGCHANGE || msg.message == WM_THEMECHANGED))
+        QTimer::singleShot(0, this, &MainWindow::refreshAppearance);
+    if (headerMenu && msg.message == WM_DWMCOMPOSITIONCHANGED)
+        QTimer::singleShot(0, this, &MainWindow::updateNativeFrame);
+    if (extendedFrame != reinterpret_cast<WId>(msg.hwnd) || !extendedFrame || isFullScreen())
+        return QMainWindow::nativeEvent(eventType, message, result);
+
+    LRESULT dwmResult = 0;
+    if (DwmDefWindowProc(msg.hwnd, msg.message, msg.wParam, msg.lParam, &dwmResult)) {
+        *result = dwmResult;
+        return true;
+    }
+    if (msg.message == WM_NCCALCSIZE && msg.wParam) {
+        // DWM needs the top edge of the client at the window's top for native caption hit testing.
+        // Keep the other insets so maximized content stays within the monitor's work area.
+        auto &client = reinterpret_cast<NCCALCSIZE_PARAMS *>(msg.lParam)->rgrc[0];
+        const LONG top = client.top;
+        DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        client.top = top;
         *result = 0;
         return true;
     }
-    if (maximizeButton && event->message == WM_NCHITTEST && !isFullScreen()) {
-        POINT point{GET_X_LPARAM(event->lParam), GET_Y_LPARAM(event->lParam)};
-        RECT client{};
-        if (ScreenToClient(event->hwnd, &point) && GetClientRect(event->hwnd, &client)) {
-            const qreal scale = devicePixelRatioF();
-            if (!isMaximized()) {
-                const int grip = qRound(6 * scale);
-                const bool left = point.x < grip;
-                const bool right = point.x >= client.right - grip;
-                if (point.y < grip) {
-                    *result = left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
-                    return true;
-                }
-                if (point.y >= client.bottom - grip) {
-                    *result = left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
-                    return true;
-                }
-                if (left || right) {
-                    *result = left ? HTLEFT : HTRIGHT;
-                    return true;
+    if (msg.message == WM_NCHITTEST) {
+        POINT point{GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
+        if (ScreenToClient(msg.hwnd, &point)) {
+            if (!IsZoomed(msg.hwnd)) {
+                const UINT dpi = GetDpiForWindow(msg.hwnd);
+                const int border = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                if (point.y < border) {
+                    const int corner = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi);
+                    RECT client{};
+                    if (GetClientRect(msg.hwnd, &client)) {
+                        *result = point.x < corner ? HTTOPLEFT : point.x >= client.right - corner ? HTTOPRIGHT : HTTOP;
+                        return true;
+                    }
                 }
             }
-            const QPoint position(qRound(point.x / scale), qRound(point.y / scale));
-            if (workspaceTitle && workspaceTitle->rect().contains(workspaceTitle->mapFrom(this, position))) {
-                *result = HTCAPTION;
+            const qreal scale = devicePixelRatioF();
+            const QPoint position(qFloor(point.x / scale), qFloor(point.y / scale));
+            const QPoint inHeader = menuWidget()->mapFrom(this, position);
+            if (menuWidget()->rect().contains(inHeader)) {
+                *result = headerMenu->geometry().contains(inHeader) || headerToolbar->geometry().contains(inHeader)
+                    ? HTCLIENT : HTCAPTION;
                 return true;
             }
         }
@@ -547,9 +700,15 @@ void MainWindow::applyAppearancePreference()
 void MainWindow::refreshAppearance()
 {
     const auto systemScheme = QApplication::styleHints()->colorScheme();
-    const bool dark = appearance == Appearance::Dark || (appearance == Appearance::System
-        && (systemScheme == Qt::ColorScheme::Dark || (systemScheme == Qt::ColorScheme::Unknown
-            && QApplication::style()->standardPalette().color(QPalette::Window).lightness() < 128)));
+    bool dark = appearance == Appearance::Dark;
+    if (appearance == Appearance::System) {
+        dark = systemScheme == Qt::ColorScheme::Dark || (systemScheme == Qt::ColorScheme::Unknown
+            && QApplication::style()->standardPalette().color(QPalette::Window).lightness() < 128);
+#ifdef Q_OS_WIN
+        if (headerMenu)
+            dark = windowsAppUsesDarkTheme().value_or(dark);
+#endif
+    }
     if (darkAppearance == dark)
         return;
     darkAppearance = dark;
@@ -561,7 +720,9 @@ void MainWindow::refreshAppearance()
         action->setIcon(workspaceIcon(symbol, colors.text));
     for (const auto &[button, symbol] : dockIcons)
         button->setIcon(workspaceIcon(symbol, colors.muted));
-    updateWindowControl();
+#ifdef Q_OS_WIN
+    updateNativeFrame();
+#endif
     for (int row = 0; row < library->count(); ++row) {
         QListWidgetItem *item = library->item(row);
         const QString id = item->data(Qt::UserRole).toString();
@@ -1359,13 +1520,73 @@ void MainWindow::updateTitle()
     const QString name = projectPath.isEmpty() ? QString("未命名工程") : QFileInfo(projectPath).completeBaseName();
     setWindowTitle(QString("%1[*]  |  FantasyHost").arg(name));
     setWindowModified(modified);
+#ifdef Q_OS_WIN
     if (workspaceTitle)
         workspaceTitle->setText(name + (modified ? " *" : "") + "  ·  FantasyHost");
+#endif
 }
+
+void MainWindow::restoreWindowState()
+{
+    const QSettings settings;
+    restoreState(settings.value(windowLayoutSetting).toByteArray());
+    const bool maximized = settings.value(windowMaximizedSetting).toBool();
+    const QRect stored = settings.value(windowGeometrySetting).toRect();
+    const QRect bounded = boundedWindowGeometry(stored);
+    if (bounded.isValid())
+        setGeometry(bounded);
+#ifdef Q_OS_WIN
+    if (bounded == stored) {
+        if (const auto hwnd = reinterpret_cast<HWND>(internalWinId())) {
+            const QRect frame = settings.value(windowFrameSetting).toRect();
+            const qreal savedRatio = settings.value(windowFrameRatioSetting).toDouble();
+            if (frame.isValid() && savedRatio > 0) {
+                const qreal factor = devicePixelRatioF() / savedRatio;
+                const QRect target(qRound(frame.x() * factor), qRound(frame.y() * factor),
+                                   qRound(frame.width() * factor), qRound(frame.height() * factor));
+                SetWindowPos(hwnd, nullptr, target.x(), target.y(), target.width(), target.height(),
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                if (maximized) {
+                    // Qt maximizes through its own frame math, which is a few pixels off for a DWM
+                    // caption, so remember the frame to reapply when the window is restored.
+                    pendingFrame = target;
+                }
+            }
+        }
+    }
+#endif
+    if (maximized)
+        setWindowState(windowState() | Qt::WindowMaximized);
+}
+
+#ifdef Q_OS_WIN
+void MainWindow::applyPendingWindowState()
+{
+    if (pendingFrame.isValid() && !isMaximized() && !isMinimized() && !isFullScreen()) {
+        if (const auto hwnd = reinterpret_cast<HWND>(internalWinId()))
+            SetWindowPos(hwnd, nullptr, pendingFrame.x(), pendingFrame.y(), pendingFrame.width(),
+                         pendingFrame.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+        pendingFrame = {};
+    }
+}
+#endif
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (confirmReplace()) {
+        const bool maximized = isMaximized();
+        const bool rememberNormal = maximized || isMinimized();
+        QSettings settings;
+        settings.setValue(windowGeometrySetting, rememberNormal ? normalGeometry() : geometry());
+#ifdef Q_OS_WIN
+        if (const auto hwnd = reinterpret_cast<HWND>(internalWinId())) {
+            settings.setValue(windowFrameSetting, windowFrameRect(hwnd, rememberNormal));
+            settings.setValue(windowFrameRatioSetting, devicePixelRatioF());
+        }
+#endif
+        settings.setValue(windowMaximizedSetting, maximized);
+        settings.setValue(windowLayoutSetting, saveState());
+        settings.sync();
         runner.reset();
         event->accept();
     } else {

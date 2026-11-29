@@ -29,7 +29,18 @@ target_compile_features(FantasyHost PRIVATE cxx_std_17)
 target_compile_definitions(FantasyHost PRIVATE QT_NO_KEYWORDS)
 target_link_libraries(FantasyHost PRIVATE Qt6::Widgets Qt6::SerialPort)
 if(WIN32)
-    target_link_libraries(FantasyHost PRIVATE ole32 shell32 uuid)
+    target_sources(FantasyHost PRIVATE src/windowstitlebar.cpp src/windowstitlebar.h)
+    target_link_libraries(FantasyHost PRIVATE comctl32 dwmapi ole32 runtimeobject shell32 uuid)
+    enable_language(RC)
+    set(FANTASYHOST_MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/src/fantasyhost.manifest")
+    if(MSVC)
+        # The MSVC linker embeds its own application manifest.
+        set(FANTASYHOST_RC_MANIFEST "")
+    else()
+        set(FANTASYHOST_RC_MANIFEST "1 RT_MANIFEST \"${FANTASYHOST_MANIFEST_PATH}\"")
+    endif()
+    configure_file(src/fantasyhost.rc.in "${CMAKE_CURRENT_BINARY_DIR}/fantasyhost.rc" @ONLY)
+    target_sources(FantasyHost PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fantasyhost.rc")
 endif()
 if(FANTASYHOST_OPENGL AND TARGET Qt6::OpenGLWidgets)
     target_link_libraries(FantasyHost PRIVATE Qt6::OpenGLWidgets)
@@ -55,3 +66,19 @@ qt_generate_deploy_app_script(
     ${deploy_options}
 )
 install(SCRIPT ${deploy_script})
+
+if(WIN32)
+    set(FANTASYHOST_SIGNING_CERT_SHA1 "" CACHE STRING "Thumbprint of the release code-signing certificate in the current user's certificate store")
+    if(FANTASYHOST_SIGNING_CERT_SHA1)
+        find_program(FANTASYHOST_SIGNTOOL NAMES signtool REQUIRED)
+        set(FANTASYHOST_SIGNING_TIMESTAMP_URL "http://timestamp.digicert.com" CACHE STRING "RFC 3161 timestamp server")
+        add_custom_command(TARGET FantasyHost POST_BUILD
+            COMMAND "${FANTASYHOST_SIGNTOOL}" sign /sha1 "${FANTASYHOST_SIGNING_CERT_SHA1}"
+                    /fd SHA256 /tr "${FANTASYHOST_SIGNING_TIMESTAMP_URL}" /td SHA256
+                    "$<TARGET_FILE:FantasyHost>"
+            COMMAND "${FANTASYHOST_SIGNTOOL}" verify /pa /tw "$<TARGET_FILE:FantasyHost>"
+            COMMENT "Signing FantasyHost.exe"
+            VERBATIM
+        )
+    endif()
+endif()

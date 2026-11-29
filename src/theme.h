@@ -31,7 +31,7 @@ struct ThemeColors {
 };
 
 enum class WorkspaceIcon {
-    New, Open, Save, Fit, Float, Close, Minimize, Maximize, Restore,
+    New, Open, Save, Fit, Float, Close,
     Serial, Camera, Image, Waveform, Recorder, Spectrum, Filter, Text, Control, Play, Pause, Stop,
 };
 

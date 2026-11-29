@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QSet>
 #include <QTimer>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -23,6 +24,9 @@ class QToolButton;
 class QVBoxLayout;
 class QMenuBar;
 class QToolBar;
+#ifdef Q_OS_WIN
+class WindowsTitleBar;
+#endif
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -34,7 +38,6 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
-    void changeEvent(QEvent *event) override;
 #ifdef Q_OS_WIN
     bool event(QEvent *event) override;
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
@@ -44,10 +47,17 @@ private:
     enum class Appearance { System, Light, Dark };
 
     void createActions();
+#ifdef Q_OS_WIN
     void createWindowHeader(QMenuBar *menu, QToolBar *toolbar);
-    void updateWindowControl();
+    void updateNativeFrame();
+    void updateCaptionLayout();
+#endif
     void createDockPanels();
     void createDockHeader(QDockWidget *dock);
+    void restoreWindowState();
+#ifdef Q_OS_WIN
+    void applyPendingWindowState();
+#endif
     void applyAppearancePreference();
     void refreshAppearance();
     void refreshInspector();
@@ -77,8 +87,14 @@ private:
     QVBoxLayout *inspectorLayout = nullptr;
     QLabel *nodeStatus = nullptr;
     QLabel *zoomStatus = nullptr;
+#ifdef Q_OS_WIN
     QLabel *workspaceTitle = nullptr;
-    QToolButton *maximizeButton = nullptr;
+    QMenuBar *headerMenu = nullptr;
+    QToolBar *headerToolbar = nullptr;
+    WId extendedFrame = 0;
+    WId titleBarWindow = 0;
+    std::unique_ptr<WindowsTitleBar> windowsTitleBar;
+#endif
     QPlainTextEdit *serialPreview = nullptr;
     QPlainTextEdit *serialInput = nullptr;
     QPlainTextEdit *textDisplayPreview = nullptr;
@@ -96,5 +112,6 @@ private:
     QList<std::pair<QToolButton *, WorkspaceIcon>> dockIcons;
     Appearance appearance = Appearance::System;
     std::optional<bool> darkAppearance;
+    QRect pendingFrame;
     bool modified = false;
 };

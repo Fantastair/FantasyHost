@@ -47,7 +47,7 @@ public:
     bool exportRecordingImage(const QUuid &id, const QString &path, QString &error) const;
     void setTheme(const ThemeColors &theme);
 #ifdef FANTASYHOST_OPENGL
-    void setOpenGLViewport(bool enabled);
+    void setOpenGLViewport(bool enabled, bool announceRenderer = true);
 #endif
 
 Q_SIGNALS:
@@ -115,6 +115,9 @@ private:
     QSet<QUuid> dirtyNodes;
     QTimer repaintTimer;
     QTimer waveformPublishTimer;
+#ifdef FANTASYHOST_OPENGL
+    std::optional<bool> pendingOpenGLValidation;
+#endif
     QSet<QUuid> changedViewports;
     QUuid hoveredWaveform;
     std::optional<WaveformDrag> waveformDrag;

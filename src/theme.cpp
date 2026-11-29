@@ -81,12 +81,6 @@ QString workspaceStyle(const ThemeColors &colors)
         QToolBar#projectToolbar QToolButton, QWidget#dockHeader QToolButton, QPushButton {
             background: transparent; color: @text; border: 1px solid transparent; border-radius: 6px;
         }
-        QToolButton#windowMinimize, QToolButton#windowMaximize, QToolButton#windowClose {
-            background: transparent; border: 1px solid transparent; border-radius: 5px;
-        }
-        QToolButton#windowMinimize:hover, QToolButton#windowMaximize:hover { background: @hover; }
-        QToolButton#windowClose:hover { background: @selection; border-color: @error; }
-        QToolButton#windowMinimize:focus, QToolButton#windowMaximize:focus, QToolButton#windowClose:focus { border-color: @accent; }
         QToolBar#projectToolbar QToolButton { padding: 5px 8px; min-height: 20px; }
         QWidget#dockHeader QToolButton { padding: 2px; }
         QToolButton#openMvSection { padding: 5px; border: 1px solid @border; border-radius: 5px; }
@@ -207,16 +201,6 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
     case WorkspaceIcon::Close:
         p.drawLine(QPointF(5, 5), QPointF(13, 13));
         p.drawLine(QPointF(13, 5), QPointF(5, 13));
-        break;
-    case WorkspaceIcon::Minimize:
-        p.drawLine(QPointF(4, 11), QPointF(14, 11));
-        break;
-    case WorkspaceIcon::Maximize:
-        p.drawRect(QRectF(4, 4, 10, 10));
-        break;
-    case WorkspaceIcon::Restore:
-        polyline({{7, 4}, {14, 4}, {14, 11}});
-        p.drawRect(QRectF(4, 7, 7, 7));
         break;
     case WorkspaceIcon::Serial:
         p.drawRoundedRect(QRectF(3, 5, 12, 8), 2, 2);

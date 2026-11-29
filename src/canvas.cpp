@@ -979,7 +979,7 @@ void Canvas::setTheme(const ThemeColors &theme)
 }
 
 #ifdef FANTASYHOST_OPENGL
-void Canvas::setOpenGLViewport(bool enabled)
+void Canvas::setOpenGLViewport(bool enabled, bool announceRenderer)
 {
     if (enabled == (qobject_cast<QOpenGLWidget *>(viewport()) != nullptr))
         return;
@@ -999,22 +999,10 @@ void Canvas::setOpenGLViewport(bool enabled)
         QSurfaceFormat format = gl->format();
         format.setSamples(4);
         gl->setFormat(format);
+        pendingOpenGLValidation = announceRenderer;
         setViewport(gl);
-        QTimer::singleShot(180, this, [this, gl = QPointer<QOpenGLWidget>(gl)] {
-            if (!gl || viewport() != gl.data())
-                return;
-            if (!gl->isValid()) {
-                setOpenGLViewport(false);
-                Q_EMIT message("OpenGL 初始化失败，已切回软件绘制。");
-                return;
-            }
-            gl->makeCurrent();
-            const auto *name = gl->context()->functions()->glGetString(GL_RENDERER);
-            const QString renderer = name ? QString::fromLatin1(reinterpret_cast<const char *>(name)) : QString();
-            gl->doneCurrent();
-            Q_EMIT message(renderer.isEmpty() ? "OpenGL 绘制已启用" : QString("OpenGL 绘制 · %1").arg(renderer));
-        });
     } else {
+        pendingOpenGLValidation.reset();
         setViewport(new QWidget);
     }
     viewport()->setMouseTracking(true);
@@ -1389,6 +1377,29 @@ void Canvas::drawForeground(QPainter *painter, const QRectF &)
 
 bool Canvas::viewportEvent(QEvent *event)
 {
+#ifdef FANTASYHOST_OPENGL
+    if (event->type() == QEvent::Show && pendingOpenGLValidation) {
+        if (auto *gl = qobject_cast<QOpenGLWidget *>(viewport())) {
+            const bool announceRenderer = *std::exchange(pendingOpenGLValidation, std::nullopt);
+            QTimer::singleShot(180, this, [this, gl = QPointer<QOpenGLWidget>(gl), announceRenderer] {
+                if (!gl || viewport() != gl.data())
+                    return;
+                if (!gl->isValid()) {
+                    setOpenGLViewport(false);
+                    Q_EMIT message("OpenGL 初始化失败，已切回软件绘制。");
+                    return;
+                }
+                if (!announceRenderer)
+                    return;
+                gl->makeCurrent();
+                const auto *name = gl->context()->functions()->glGetString(GL_RENDERER);
+                const QString renderer = name ? QString::fromLatin1(reinterpret_cast<const char *>(name)) : QString();
+                gl->doneCurrent();
+                Q_EMIT message(renderer.isEmpty() ? "OpenGL 绘制已启用" : QString("OpenGL 绘制 · %1").arg(renderer));
+            });
+        }
+    }
+#endif
     if (event->type() == QEvent::Leave && !waveformDrag)
         clearWaveformHover();
     if (event->type() == QEvent::ToolTip) {
