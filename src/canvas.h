@@ -29,6 +29,7 @@ public:
     void setNodeStatus(const QUuid &id, const QString &status);
     void setNodeDisplayText(const QUuid &id, const QString &text);
     void setNodeSpectrum(const QUuid &id, const SpectrumFrame &frame);
+    void setNodeImage(const QUuid &id, const QImage &image);
     void setControlState(const QUuid &id, ControlState state);
     QString nodeDisplayText(const QUuid &id) const;
     void sample(const QUuid &id, int channel, const QList<double> &values);

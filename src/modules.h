@@ -11,6 +11,7 @@
 #include <variant>
 
 class WaveformViewport;
+class QImage;
 struct SpectrumFrame;
 
 enum class DataType { Bytes, Number, Waveform, WaveformChannel, Any, Control };
@@ -52,6 +53,7 @@ struct ParameterDefinition {
     bool live = false;
     bool affectsPorts = false;
     QList<ParameterChoice> choices;
+    QString section;
 };
 
 struct ModuleCallbacks {
@@ -62,6 +64,7 @@ struct ModuleCallbacks {
     std::function<void(const QString &)> fail;
     std::function<void(const QString &)> displayText;
     std::function<void(const SpectrumFrame &)> displaySpectrum;
+    std::function<void(const QImage &)> displayImage;
 };
 
 class Module {
@@ -69,6 +72,7 @@ public:
     virtual ~Module() = default;
     virtual bool open(QString &) { return true; }
     virtual void close() {}
+    virtual bool applyParameters(QString &) { return false; }
     virtual void receive(const QString &, const Packet &) {}
     virtual void resetInput(const QString &) {}
     virtual std::optional<Packet> currentOutput(const QString &) const { return std::nullopt; }
@@ -99,8 +103,10 @@ struct ModuleDefinition {
     bool recordsWaveform = false;
     QList<PortDefinition> (*dynamicOutputs)(const QJsonObject &) = nullptr;
     bool displaysSpectrum = false;
+    bool displaysImage = false;
+    QString closedStatus = QStringLiteral("串口已关闭");
 
-    bool resizable() const { return scope || recordsWaveform || displaysSpectrum; }
+    bool resizable() const { return scope || recordsWaveform || displaysSpectrum || displaysImage; }
 };
 
 const QList<ModuleDefinition> &moduleDefinitions();

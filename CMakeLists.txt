@@ -12,6 +12,8 @@ qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/graph.cpp src/graph.h
     src/modules.cpp src/modules.h
+    src/openmv.cpp src/openmv.h
+    src/openmvsettings.cpp
     src/filter.cpp src/filter.h
     src/textdisplay.cpp src/textdisplay.h
     src/runner.cpp src/runner.h
@@ -40,7 +42,8 @@ install(TARGETS FantasyHost BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 if(WIN32 AND Qt6_VERSION VERSION_GREATER_EQUAL 6.8)
     set(deploy_options DEPLOY_TOOL_OPTIONS
         --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw
-        --skip-plugin-types generic,imageformats,networkinformation,tls
+        --skip-plugin-types generic,networkinformation,tls
+        --include-plugins qjpeg
     )
 endif()
 qt_generate_deploy_app_script(

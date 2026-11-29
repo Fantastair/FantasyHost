@@ -21,6 +21,7 @@ public:
     void close(const QUuid &id);
     bool isOpen(const QUuid &id) const;
     void updateParameters(const Node &node);
+    bool applyParameters(const QUuid &id, QString &error);
     bool hasWaveformReceivers(const QUuid &id) const;
     void publishWaveform(const QUuid &id, const WaveformPacket &packet);
     bool sendManual(const QUuid &id, const QString &text, QString &error);
@@ -33,6 +34,7 @@ Q_SIGNALS:
     void serialReceived(const QUuid &id, const QByteArray &bytes);
     void textReceived(const QUuid &id, const QString &text);
     void spectrumReceived(const QUuid &id, const SpectrumFrame &frame);
+    void imageReceived(const QUuid &id, const QImage &image);
     void waveformRequested(const QUuid &id);
     void controlStateChanged(const QUuid &id, ControlState state);
     void statusChanged(const QUuid &id, const QString &status);
@@ -47,6 +49,7 @@ private:
         std::unique_ptr<Module> module;
         bool manualOpen;
         bool active;
+        QString closedStatus;
         bool closing = false;
         quint64 session = 0;
     };

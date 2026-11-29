@@ -10,6 +10,7 @@
 #include <QGraphicsScene>
 #include <QGraphicsSceneMouseEvent>
 #include <QHelpEvent>
+#include <QImage>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -69,6 +70,8 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
             return customSize;
         if (definition.displaysSpectrum)
             return {436, 277};
+        if (definition.displaysImage)
+            return {360, 353};
         return definition.recordsWaveform ? QSizeF(488, 317) : QSizeF(352, 248);
     }
     if (definition.displaysText)
@@ -252,7 +255,7 @@ public:
                 if (definition.displaysText)
                     continue;
                 painter->setPen(colors.muted);
-                qreal labelWidth = resizable() && !output ? chartLeft() - 16 : cardWidth / 2 - 13;
+                qreal labelWidth = resizable() && !definition.displaysImage && !output ? chartLeft() - 16 : cardWidth / 2 - 13;
                 if (output && port.type == DataType::WaveformChannel)
                     labelWidth = 32;
                 const QRectF label(output ? cardWidth - 13 - labelWidth : 12, position.y() - 9, labelWidth, 18);
@@ -267,11 +270,13 @@ public:
             paintWaveform(*painter, recordingChart(), recordingFrame, recordingLayout, colors, recordingHover);
         else if (definition.displaysSpectrum)
             paintSpectrum(*painter, recordingChart(), spectrum, colors);
+        else if (definition.displaysImage)
+            paintImage(*painter);
         else if (isConsole())
             paintControlConsole(*painter);
         else if (!definition.displaysText) {
             painter->setPen(failed ? colors.error : colors.muted);
-            const QString label = shownStatus.isEmpty() ? (definition.manualOpen ? QString("串口已关闭") : QString("等待输入")) : shownStatus;
+            const QString label = shownStatus.isEmpty() ? (definition.manualOpen ? definition.closedStatus : QString("等待输入")) : shownStatus;
             painter->drawText(QRectF(14, lowestPort(inputPorts.size(), outputPorts.size()) + 16, cardWidth - 28, 22),
                               Qt::AlignLeft | Qt::AlignVCenter, painter->fontMetrics().elidedText(label, Qt::ElideRight, cardWidth - 28));
         }
@@ -352,6 +357,7 @@ public:
     const QString &displayText() const { return pendingText; }
     void setDisplayText(const QString &text) { pendingText = text; }
     void setSpectrum(const SpectrumFrame &frame) { spectrum = frame; update(); }
+    void setImage(const QImage &frame) { image = frame; update(); }
 
     void setControlState(ControlState state)
     {
@@ -666,6 +672,26 @@ private:
 
     bool resizable() const { return definition.resizable(); }
 
+    void paintImage(QPainter &painter) const
+    {
+        const qreal top = lowestPort(inputPorts.size(), outputPorts.size()) + 14;
+        const QRectF preview = card().adjusted(14, top, -14, -32);
+        painter.fillRect(preview, colors.plot);
+        if (!image.isNull()) {
+            const QSizeF size = QSizeF(image.size()).scaled(preview.size(), Qt::KeepAspectRatio);
+            const QRectF target(preview.center() - QPointF(size.width() / 2, size.height() / 2), size);
+            painter.save();
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(target, image);
+            painter.restore();
+        }
+        painter.setPen(failed ? colors.error : colors.muted);
+        const QRectF footer = card().adjusted(14, preview.bottom() + 3, -25, -5);
+        const QString status = shownStatus.isEmpty() ? definition.closedStatus : shownStatus;
+        painter.drawText(footer, Qt::AlignLeft | Qt::AlignVCenter,
+                         painter.fontMetrics().elidedText(status, Qt::ElideRight, footer.width()));
+    }
+
     qreal chartLeft() const
     {
         return inputPorts.isEmpty() ? 13 : inputPorts.first().id == "ch1" && inputPorts.first().label != "CH1" ? 78 : 47;
@@ -836,6 +862,7 @@ private:
     WaveformLayout recordingLayout = WaveformLayout::Overlay;
     WaveformHover recordingHover;
     SpectrumFrame spectrum;
+    QImage image;
     int recordingRate = 1000;
     int configuredChannels = 1;
     QString pendingStatus;
@@ -1173,6 +1200,12 @@ void Canvas::setNodeSpectrum(const QUuid &id, const SpectrumFrame &frame)
 {
     if (NodeItem *item = nodes.value(id); item && item->definition.displaysSpectrum)
         item->setSpectrum(frame);
+}
+
+void Canvas::setNodeImage(const QUuid &id, const QImage &image)
+{
+    if (NodeItem *item = nodes.value(id); item && item->definition.displaysImage)
+        item->setImage(image);
 }
 
 void Canvas::setControlState(const QUuid &id, ControlState state)

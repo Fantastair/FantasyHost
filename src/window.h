@@ -14,6 +14,7 @@
 class Canvas;
 class QAction;
 class QDockWidget;
+class QFormLayout;
 class QLabel;
 class QListWidget;
 class QPlainTextEdit;
@@ -50,6 +51,7 @@ private:
     void applyAppearancePreference();
     void refreshAppearance();
     void refreshInspector();
+    void refreshOpenMvRows(const Node &node);
     void createSerialControls(QWidget *pane, const Node &node);
     void createScopeControls(QWidget *pane, const QUuid &id);
     void createRecorderControls(QWidget *pane, const QUuid &id);
@@ -58,7 +60,7 @@ private:
     void refreshSerialPreview();
     void commitInspectorEdits();
     void setParameter(const QUuid &id, const QString &parameter, const QJsonValue &value);
-    void toggleSerial(const QUuid &id);
+    void toggleDevice(const QUuid &id);
     void showFailure(const QUuid &id, const QString &message);
     void setProject(Graph next, const QString &path = {});
     void chooseProject();
@@ -83,6 +85,8 @@ private:
     QHash<QUuid, QByteArray> serialHistory;
     QHash<QUuid, QString> serialDrafts;
     QHash<QUuid, QString> textTemplateDrafts;
+    QMap<QString, QFormLayout *> openMvForms;
+    QMap<QString, bool> openMvExpanded;
     QSet<QString> activeCsvDestinations;
     QTimer serialPreviewTimer;
     QUuid inspectedNode;

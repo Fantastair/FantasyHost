@@ -1,6 +1,7 @@
 #include "window.h"
 
 #include "canvas.h"
+#include "openmv.h"
 #include "scope.h"
 #include "waveform.h"
 
@@ -57,7 +58,7 @@ const QString appearanceSetting = "view/appearance";
 constexpr qsizetype serialPreviewLimit = 16 * 1024;
 const QMap<QString, WorkspaceIcon> moduleIcons{
     {"control", WorkspaceIcon::Control},
-    {"serial", WorkspaceIcon::Serial}, {"scope", WorkspaceIcon::Waveform},
+    {"serial", WorkspaceIcon::Serial}, {"openmv", WorkspaceIcon::Camera}, {"scope", WorkspaceIcon::Waveform},
     {"recorder", WorkspaceIcon::Recorder}, {"text", WorkspaceIcon::Text},
     {"spectrum", WorkspaceIcon::Spectrum},
     {"filter", WorkspaceIcon::Filter},
@@ -304,6 +305,7 @@ MainWindow::MainWindow(QWidget *parent)
             serialPreviewTimer.start();
     });
     connect(&runner, &GraphRunner::statusChanged, canvas, &Canvas::setNodeStatus);
+    connect(&runner, &GraphRunner::imageReceived, canvas, &Canvas::setNodeImage);
     connect(&runner, &GraphRunner::statusChanged, this, [this](const QUuid &id, const QString &status) {
         if (nodeStatus && id == inspectedNode)
             showNodeStatus(*nodeStatus, status);
@@ -651,6 +653,7 @@ void MainWindow::refreshInspector()
     serialPreview = nullptr;
     serialInput = nullptr;
     textDisplayPreview = nullptr;
+    openMvForms.clear();
     while (QLayoutItem *item = inspectorLayout->takeAt(0)) {
         delete item->widget();
         delete item;
@@ -694,12 +697,42 @@ void MainWindow::refreshInspector()
         createRecorderControls(pane, id);
     else if (definition.id == "serial")
         createSerialControls(pane, *node);
+    else if (definition.id == "openmv") {
+        const bool cameraOpen = runner.isOpen(id);
+        auto *toggle = new QPushButton(cameraOpen ? "断开相机" : "连接相机", pane);
+        toggle->setObjectName("cameraToggle");
+        toggle->setProperty("portOpen", cameraOpen);
+        connect(toggle, &QPushButton::clicked, this, [this, id] { toggleDevice(id); });
+        inspectorLayout->addWidget(toggle);
+        if (cameraOpen && node->parameters.value("source") == "builtin") {
+            auto *apply = new QPushButton("应用相机设置", pane);
+            apply->setObjectName("openMvApply");
+            connect(apply, &QPushButton::clicked, this, [this, id] {
+                commitInspectorEdits();
+                QString error;
+                if (runner.applyParameters(id, error))
+                    statusBar()->clearMessage();
+                else
+                    statusBar()->showMessage(error, 8500);
+            });
+            inspectorLayout->addWidget(apply);
+        }
+    }
 
-    auto *formPane = new QWidget(pane);
-    auto *form = new QFormLayout(formPane);
-    form->setContentsMargins(0, 4, 0, 4);
-    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    const bool camera = definition.id == "openmv";
+    const auto makeForm = [](QWidget *parent) {
+        auto *form = new QFormLayout(parent);
+        form->setContentsMargins(0, 4, 0, 4);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        return form;
+    };
+    auto *mainFormPane = new QWidget(pane);
+    auto *mainForm = makeForm(mainFormPane);
+    if (!definition.parameters.isEmpty())
+        inspectorLayout->addWidget(mainFormPane);
+    else
+        delete mainFormPane;
     for (const ParameterDefinition &parameter : definition.parameters) {
         const bool stream = definition.id == "filter" && node->parameters.value("processType").toString() == "stream";
         if ((definition.displaysSpectrum || (definition.id == "filter" && !stream)) && parameter.id == "channels"
@@ -722,6 +755,38 @@ void MainWindow::refreshInspector()
                 || (bypass && parameter.id == "tapCount"))
                 continue;
         }
+        QFormLayout *form = mainForm;
+        if (camera && !parameter.section.isEmpty()) {
+            form = openMvForms.value(parameter.section);
+            if (!form) {
+                auto *section = new QWidget(pane);
+                auto *sectionLayout = new QVBoxLayout(section);
+                sectionLayout->setContentsMargins(0, 0, 0, 0);
+                sectionLayout->setSpacing(2);
+                auto *toggle = new QToolButton(section);
+                toggle->setObjectName("openMvSection");
+                toggle->setText(parameter.section);
+                toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+                toggle->setCheckable(true);
+                toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                const bool expanded = openMvExpanded.value(parameter.section, openMvForms.isEmpty());
+                toggle->setChecked(expanded);
+                toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+                sectionLayout->addWidget(toggle);
+                auto *fields = new QWidget(section);
+                form = makeForm(fields);
+                openMvForms.insert(parameter.section, form);
+                sectionLayout->addWidget(fields);
+                fields->setVisible(expanded);
+                connect(toggle, &QToolButton::toggled, this, [this, toggle, fields, name = parameter.section](bool show) {
+                    openMvExpanded.insert(name, show);
+                    toggle->setArrowType(show ? Qt::DownArrow : Qt::RightArrow);
+                    fields->setVisible(show);
+                });
+                inspectorLayout->addWidget(section);
+            }
+        }
+        QWidget *formPane = form->parentWidget();
         const QJsonValue current = node->parameters.value(parameter.id);
         QWidget *editor = nullptr;
         if (parameter.kind == ParameterKind::TextTemplate) {
@@ -765,12 +830,14 @@ void MainWindow::refreshInspector()
             combo->setEditable(true);
             combo->setInsertPolicy(QComboBox::NoInsert);
             combo->setEditText(current.toString());
-            combo->lineEdit()->setPlaceholderText("选择或输入端口名");
-            const auto scan = [combo] {
+            combo->lineEdit()->setPlaceholderText(camera ? "留空自动检测" : "选择或输入端口名");
+            const auto scan = [combo, camera] {
                 const QString text = combo->currentText();
                 const QSignalBlocker hold(combo);
                 combo->clear();
                 for (const QSerialPortInfo &port : QSerialPortInfo::availablePorts()) {
+                    if (camera && !isOpenMvPort(port))
+                        continue;
                     combo->addItem(port.portName());
                     combo->setItemData(combo->count() - 1, port.description(), Qt::ToolTipRole);
                 }
@@ -797,16 +864,33 @@ void MainWindow::refreshInspector()
         }
         if (editor->objectName().isEmpty())
             editor->setObjectName(parameter.id);
+        if (camera && !parameter.section.isEmpty())
+            editor->setProperty("openMvParameter", parameter.id);
         editor->setAccessibleName(parameter.label);
         editor->setEnabled(!runner.isOpen(id) || parameter.live);
         form->addRow(parameter.label, editor);
     }
-    if (!definition.parameters.isEmpty())
-        inspectorLayout->addWidget(formPane);
-    else
-        delete formPane;
-
+    if (camera)
+        refreshOpenMvRows(*node);
     inspectorLayout->addStretch();
+}
+
+void MainWindow::refreshOpenMvRows(const Node &node)
+{
+    const auto &definition = *moduleDefinition(node.type);
+    const bool builtin = node.parameters.value("source") == "builtin";
+    for (auto *form : openMvForms) {
+        form->parentWidget()->parentWidget()->setVisible(builtin);
+        for (int index = 0; index < form->rowCount(); ++index) {
+            const auto *field = form->itemAt(index, QFormLayout::FieldRole);
+            if (!field || !field->widget())
+                continue;
+            auto *editor = field->widget();
+            const auto *parameter = parameterDefinition(definition, editor->property("openMvParameter").toString());
+            if (parameter)
+                form->setRowVisible(index, openMvParameterVisible(*parameter, node.parameters));
+        }
+    }
 }
 
 QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node, const ParameterDefinition &parameter)
@@ -874,7 +958,7 @@ void MainWindow::createSerialControls(QWidget *pane, const Node &node)
     auto *toggle = new QPushButton(portOpen ? "关闭串口" : "打开串口", section);
     toggle->setObjectName("serialToggle");
     toggle->setProperty("portOpen", portOpen);
-    connect(toggle, &QPushButton::clicked, this, [this, id] { toggleSerial(id); });
+    connect(toggle, &QPushButton::clicked, this, [this, id] { toggleDevice(id); });
     layout->addWidget(toggle);
     layout->addWidget(wrappedLabel("接收预览", section));
     const QFont terminalFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
@@ -1120,6 +1204,8 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
         refreshSerialPreview();
     const bool changesInspectorFields = ((node.type == "spectrum" || node.type == "filter") && parameter == "inputLayout")
         || (node.type == "filter" && parameter == "filterMode");
+    if (inspectedNode == id && node.type == "openmv")
+        refreshOpenMvRows(node);
     if (inspectedNode == id && changesInspectorFields)
         QTimer::singleShot(0, this, [this, id] { if (id == inspectedNode) refreshInspector(); });
     if (!removed.isEmpty()) {
@@ -1129,7 +1215,7 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
     markModified();
 }
 
-void MainWindow::toggleSerial(const QUuid &id)
+void MainWindow::toggleDevice(const QUuid &id)
 {
     commitInspectorEdits();
     if (runner.isOpen(id)) {

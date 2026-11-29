@@ -2,6 +2,7 @@
 #include "spectrum.h"
 #include "waveform.h"
 
+#include <QImage>
 #include <QSet>
 #include <QTimer>
 
@@ -75,10 +76,11 @@ void GraphRunner::add(const Node &node)
         [this, id](const QString &message) { fail(id, message); },
         [this, id](const QString &text) { Q_EMIT textReceived(id, text); },
         [this, id](const SpectrumFrame &frame) { Q_EMIT spectrumReceived(id, frame); },
+        [this, id](const QImage &image) { Q_EMIT imageReceived(id, image); },
     });
-    setStatus(id, definition.manualOpen ? "串口已关闭" : "等待输入");
+    setStatus(id, definition.manualOpen ? definition.closedStatus : QString("等待输入"));
     module->setParameters(node.parameters);
-    modules.emplace(id, Entry{std::move(module), definition.manualOpen, !definition.manualOpen});
+    modules.emplace(id, Entry{std::move(module), definition.manualOpen, !definition.manualOpen, definition.closedStatus});
 }
 
 void GraphRunner::reset()
@@ -101,7 +103,7 @@ bool GraphRunner::open(const QUuid &id, QString &error)
         return false;
     Entry &entry = found->second;
     if (entry.closing) {
-        error = "串口正在关闭，请稍后再试。";
+        error = "设备正在关闭，请稍后再试。";
         return false;
     }
     if (entry.active)
@@ -126,7 +128,7 @@ void GraphRunner::close(const QUuid &id)
     entry.closing = false;
     entry.module->close();
     resetOutputs(id);
-    setStatus(id, "串口已关闭");
+    setStatus(id, entry.closedStatus);
 }
 
 bool GraphRunner::isOpen(const QUuid &id) const
@@ -140,6 +142,15 @@ void GraphRunner::updateParameters(const Node &node)
     const auto found = modules.find(node.id);
     if (found != modules.end())
         found->second.module->setParameters(node.parameters);
+}
+
+bool GraphRunner::applyParameters(const QUuid &id, QString &error)
+{
+    if (!isOpen(id)) {
+        error = "连接设备后即可应用设置。";
+        return false;
+    }
+    return modules.at(id).module->applyParameters(error);
 }
 
 bool GraphRunner::hasWaveformReceivers(const QUuid &id) const

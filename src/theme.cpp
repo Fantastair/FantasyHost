@@ -89,6 +89,9 @@ QString workspaceStyle(const ThemeColors &colors)
         QToolButton#windowMinimize:focus, QToolButton#windowMaximize:focus, QToolButton#windowClose:focus { border-color: @accent; }
         QToolBar#projectToolbar QToolButton { padding: 5px 8px; min-height: 20px; }
         QWidget#dockHeader QToolButton { padding: 2px; }
+        QToolButton#openMvSection { padding: 5px; border: 1px solid @border; border-radius: 5px; }
+        QToolButton#openMvSection:hover { background: @hover; }
+        QToolButton#openMvSection:focus { border-color: @accent; }
         QToolBar#projectToolbar QToolButton:hover, QWidget#dockHeader QToolButton:hover, QPushButton:hover { background: @hover; }
         QToolBar#projectToolbar QToolButton:pressed, QWidget#dockHeader QToolButton:pressed, QPushButton:pressed { background: @selection; }
         QToolBar#projectToolbar QToolButton:focus, QWidget#dockHeader QToolButton:focus,
@@ -96,9 +99,12 @@ QString workspaceStyle(const ThemeColors &colors)
         QPushButton { background: @card; border-color: @border; padding: 5px 9px; min-height: 19px; }
         QPushButton#followRecording:checked { background: @selection; color: @accent; border-color: @accent; }
         QPushButton#followRecording:checked:hover { color: @accentHover; border-color: @accentHover; }
-        QPushButton#serialToggle[portOpen="false"], QPushButton#applyTextTemplate:enabled { background: @accent; color: @onAccent; border-color: @accent; }
-        QPushButton#serialToggle[portOpen="false"]:hover, QPushButton#applyTextTemplate:enabled:hover { background: @accentHover; }
-        QPushButton#serialToggle[portOpen="false"]:focus, QPushButton#applyTextTemplate:enabled:focus { border-color: @onAccent; }
+        QPushButton#serialToggle[portOpen="false"], QPushButton#cameraToggle[portOpen="false"],
+        QPushButton#openMvApply:enabled, QPushButton#applyTextTemplate:enabled { background: @accent; color: @onAccent; border-color: @accent; }
+        QPushButton#serialToggle[portOpen="false"]:hover, QPushButton#cameraToggle[portOpen="false"]:hover,
+        QPushButton#openMvApply:enabled:hover, QPushButton#applyTextTemplate:enabled:hover { background: @accentHover; }
+        QPushButton#serialToggle[portOpen="false"]:focus, QPushButton#cameraToggle[portOpen="false"]:focus,
+        QPushButton#openMvApply:enabled:focus, QPushButton#applyTextTemplate:enabled:focus { border-color: @onAccent; }
         QPushButton:disabled, QLineEdit:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
             color: @disabled; background: @surface;
         }
@@ -216,6 +222,10 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
         p.drawRoundedRect(QRectF(3, 5, 12, 8), 2, 2);
         for (int x : {6, 9, 12})
             p.drawPoint(QPointF(x, 9));
+        break;
+    case WorkspaceIcon::Camera:
+        p.drawRoundedRect(QRectF(2, 5, 14, 10), 2, 2);
+        p.drawEllipse(QPointF(9, 10), 3, 3);
         break;
     case WorkspaceIcon::Waveform:
         p.drawRoundedRect(QRectF(2, 3, 14, 12), 2, 2);

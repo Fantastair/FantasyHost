@@ -1,4 +1,5 @@
 #include "modules.h"
+#include "openmv.h"
 
 #include "filter.h"
 #include "scope.h"
@@ -441,6 +442,7 @@ const QList<ModuleDefinition> &moduleDefinitions()
             choice("rxFormat", "接收预览格式", "text", serialFormats, true),
             choice("lineEnding", "发送追加", "none", {{"none", "无"}, {"lf", "LF"}, {"crlf", "CRLF"}, {"cr", "CR"}}, true),
         }, &create<SerialTransceiver>, nullptr, false, true},
+        openMvDefinition(),
         {"scope", "示波器", "从串口字节流解码样本，并实时显示多通道波形。", {}, {}, waveformInputParameters() + QList<ParameterDefinition>{
             number("timeBase", "时基 (ms/格)", 10, 0.001, 10000, 3, true),
             choice("verticalMode", "垂直范围", "auto", {{"auto", "自动缩放"}, {"manual", "手动"}}, true),
