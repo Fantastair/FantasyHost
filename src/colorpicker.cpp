@@ -62,6 +62,69 @@ QString formatComponent(double value)
         text.chop(1);
     return text;
 }
+
+QString formatHsx(const QString &format, const ColorComponents &components)
+{
+    return QString("%1(%2, %3%, %4%)").arg(format, formatComponent(components[0] * 360),
+        formatComponent(components[1] * 100), formatComponent(components[2] * 100));
+}
+}
+
+void ColorSelection::setColor(const QColor &color)
+{
+    rgb = QColor::fromRgb(color.rgb());
+    const QColor hsvColor = color.toHsv();
+    const QColor hslColor = color.toHsl();
+    const double hue = color.spec() == QColor::Hsl ? hslColor.hslHueF() : hsvColor.hsvHueF();
+    if (hue >= 0)
+        hsv[0] = hsl[0] = hue;
+
+    hsv[2] = hsvColor.valueF();
+    hsl[2] = hslColor.lightnessF();
+    // Black in HSV and black/white in HSL do not encode saturation in RGB.
+    if (hsv[2] > 0 || color.spec() == QColor::Hsv)
+        hsv[1] = hsvColor.hsvSaturationF();
+    if ((hsl[2] > 0 && hsl[2] < 1) || color.spec() == QColor::Hsl)
+        hsl[1] = hslColor.hslSaturationF();
+    if (hsv[2] == 0 && color.spec() == QColor::Hsl)
+        hsv[1] = hsl[1];
+    else if (hsl[2] == 0 && color.spec() == QColor::Hsv)
+        hsl[1] = hsv[1];
+}
+
+void ColorSelection::setComponents(ColorModel model, const ColorComponents &values)
+{
+    if (model == ColorModel::Rgb) {
+        setColor(QColor(qRound(values[0] * 255), qRound(values[1] * 255), qRound(values[2] * 255)));
+        return;
+    }
+    const double hue = std::fmod(values[0], 1.0);
+    if (model == ColorModel::Hsv) {
+        setColor(QColor::fromHsvF(hue, values[1], values[2]));
+        hsv = values;
+    } else {
+        setColor(QColor::fromHslF(hue, values[1], values[2]));
+        hsl = values;
+    }
+    hsv[0] = hsl[0] = values[0];
+}
+
+ColorComponents ColorSelection::components(ColorModel model) const
+{
+    if (model == ColorModel::Hsv)
+        return hsv;
+    if (model == ColorModel::Hsl)
+        return hsl;
+    return {rgb.redF(), rgb.greenF(), rgb.blueF()};
+}
+
+QString ColorSelection::text(const QString &format) const
+{
+    if (format == "hsv")
+        return formatHsx(format, hsv);
+    if (format == "hsl")
+        return formatHsx(format, hsl);
+    return formatColorText(rgb, format);
 }
 
 ModuleDefinition colorPickerDefinition()
@@ -70,7 +133,7 @@ ModuleDefinition colorPickerDefinition()
         {"hex", "HEX (#RRGGBB)"}, {"rgb", "RGB"}, {"hsv", "HSV"},
         {"hsl", "HSL"}, {"packed", "打包 RGB (0xRRGGBB)"},
     };
-    return {colorPickerType, "颜色选择器", "在画布的色带和色板上拖动，实时输出颜色。", {},
+    return {colorPickerType, "颜色选择器", "在画布上用色板或 RGB、HSV、HSL 分量滑块调色。", {},
         {{colorPort, "颜色", DataType::Color}, {colorTextPort, "格式化文本", DataType::Bytes}}, {
             {colorInputFormat, "输入格式", ParameterKind::Choice, "hex", 0, 0, 0, true, false, formats},
             {colorPort, "颜色值", ParameterKind::Color, "#4285f4", 0, 0, 0, true},
@@ -123,8 +186,8 @@ QColor parseColorText(QString text, QString format)
     if (!hue || !saturation || !level)
         return {};
     const double h = std::fmod(*hue, 360) / 360;
-    return format == "hsv" ? QColor::fromHsvF(h, *saturation / 100, *level / 100).toRgb()
-                           : QColor::fromHslF(h, *saturation / 100, *level / 100).toRgb();
+    return format == "hsv" ? QColor::fromHsvF(h, *saturation / 100, *level / 100)
+                           : QColor::fromHslF(h, *saturation / 100, *level / 100);
 }
 
 QString formatColorText(const QColor &color, const QString &format)
@@ -138,8 +201,7 @@ QString formatColorText(const QColor &color, const QString &format)
         const qreal hue = hsv ? color.hsvHueF() : color.hslHueF();
         const qreal saturation = hsv ? color.hsvSaturationF() : color.hslSaturationF();
         const qreal level = hsv ? color.valueF() : color.lightnessF();
-        return QString("%1(%2, %3%, %4%)").arg(format, formatComponent(std::max(qreal(0), hue) * 360),
-            formatComponent(saturation * 100), formatComponent(level * 100));
+        return formatHsx(format, {std::max(qreal(0), hue), saturation, level});
     }
     return color.name().toUpper();
 }

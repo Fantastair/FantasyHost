@@ -31,6 +31,8 @@ public:
     void setNodeSpectrum(const QUuid &id, const SpectrumFrame &frame);
     void setNodeImage(const QUuid &id, const QImage &image);
     void setControlState(const QUuid &id, ControlState state);
+    QString colorPickerText(const QUuid &id, const QString &format) const;
+    void setColorPickerColor(const QUuid &id, const QColor &color);
     QString nodeDisplayText(const QUuid &id) const;
     void sample(const QUuid &id, int channel, const QList<double> &values);
     void updateNodeSettings(const Node &node, const QList<QUuid> &removedEdges);
@@ -62,6 +64,8 @@ Q_SIGNALS:
     void recordingViewportChanged(const QUuid &id);
     void controlActivated(const QUuid &id, ControlAction action);
     void colorPicked(const QUuid &id, const QColor &color);
+    void colorFormatPicked(const QUuid &id, const QString &format);
+    void screenColorRequested(const QUuid &id);
     void textEditRequested(const QUuid &id);
 #ifdef FANTASYHOST_OPENGL
     void openGLViewportChanged(bool enabled);

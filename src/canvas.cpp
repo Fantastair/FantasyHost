@@ -54,13 +54,22 @@ constexpr qreal controlButtonGap = 8;
 constexpr QRectF colorPlane{15, 96, 210, 104};
 constexpr QRectF hueStrip{15, 212, 210, 14};
 constexpr QRectF colorSwatch{15, 237, 26, 17};
+constexpr QRectF screenColorButton{15, 51, 30, 30};
+constexpr QRectF colorModelTabs{15, 265, 210, 24};
 
-enum class ColorControl { Plane, Hue };
+enum class ColorControl { Plane, Hue, Screen, First, Second, Third };
+constexpr std::array componentControls{ColorControl::First, ColorControl::Second, ColorControl::Third};
+constexpr std::array sliderModels{ColorModel::Rgb, ColorModel::Hsv, ColorModel::Hsl};
+const std::array<QString, 3> sliderFormats{"rgb", "hsv", "hsl"};
+const std::array<QString, 3> sliderLabels{"RGB", "HSV", "HSL"};
+
+QRectF componentTrack(int index) { return {43, 306.0 + 24 * index, 137, 6}; }
 
 struct ColorPickerState {
-    QColor color;
+    ColorSelection selection;
     QString outputFormat;
-    qreal hue = 0;
+    ColorModel model = ColorModel::Rgb;
+    bool screenButtonHovered = false;
     std::optional<ColorControl> pressed;
 };
 
@@ -82,7 +91,7 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
     if (definition.id == "control")
         return {210, controlTop + controlButtonSize + 13};
     if (definition.id == colorPickerType)
-        return {240, 267};
+        return {240, 374};
     if (definition.resizable()) {
         if (customSize.isValid())
             return customSize;
@@ -326,13 +335,12 @@ public:
             keyboardControl.reset();
         }
         if (picker) {
+            const QString inputFormat = node.parameters.value(colorInputFormat).toString();
+            picker->model = inputFormat == "hsv" ? ColorModel::Hsv : inputFormat == "hsl" ? ColorModel::Hsl : ColorModel::Rgb;
             picker->outputFormat = node.parameters.value(colorOutputFormat).toString();
             const QColor stored(node.parameters.value(colorPort).toString());
-            if (stored != picker->color) {
-                picker->color = stored;
-                if (stored.hsvHueF() >= 0)
-                    picker->hue = stored.hsvHueF();
-            }
+            if (stored != picker->selection.color())
+                picker->selection.setColor(stored);
         }
         const bool changed = nextPorts != inputPorts || nextOutputs != outputPorts;
         if (changed) {
@@ -404,6 +412,8 @@ public:
 
     QString controlToolTip(QPointF position) const
     {
+        if (pickerControlsVisible() && screenColorButton.contains(position))
+            return "屏幕取色";
         if (const auto action = controlAt(position)) {
             if (const auto command = controlCommandFor(*action, consoleState))
                 return controlCommandLabel(*command);
@@ -434,6 +444,18 @@ public:
     std::function<void(bool)> recordingFollowChanged;
     std::function<void(ControlAction)> controlActivated;
     std::function<void(const QColor &)> colorPicked;
+    std::function<void(const QString &)> colorFormatPicked;
+    std::function<void()> screenColorRequested;
+
+    QString pickerText(const QString &format) const { return picker ? picker->selection.text(format) : QString(); }
+
+    void setPickerColor(const QColor &color)
+    {
+        if (picker && color.isValid()) {
+            picker->selection.setColor(color);
+            publishPickerColor();
+        }
+    }
 
     qint64 recordingSamples() const { return recording ? recording->sampleCount() : 0; }
     bool recordingFollowing() const { return recording && followLatest; }
@@ -535,21 +557,17 @@ public:
 protected:
     void hoverMoveEvent(QGraphicsSceneHoverEvent *event) override
     {
-        if (picker) {
-            if (colorControlAt(event->pos()))
-                setCursor(Qt::CrossCursor);
-            else
-                unsetCursor();
-        } else {
+        if (picker)
+            setScreenButtonHovered(pickerControlsVisible() && screenColorButton.contains(event->pos()));
+        else
             setHoveredControl(controlAt(event->pos()));
-        }
         QGraphicsItem::hoverMoveEvent(event);
     }
 
     void hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override
     {
         if (picker)
-            unsetCursor();
+            setScreenButtonHovered(false);
         else
             setHoveredControl({});
         QGraphicsItem::hoverLeaveEvent(event);
@@ -558,10 +576,22 @@ protected:
     void mousePressEvent(QGraphicsSceneMouseEvent *event) override
     {
         if (event->button() == Qt::LeftButton) {
+            if (const auto model = colorModelAt(event->pos())) {
+                selectCardControl();
+                if (colorFormatPicked)
+                    colorFormatPicked(sliderFormats[*model]);
+                event->accept();
+                return;
+            }
             if (const auto control = colorControlAt(event->pos())) {
                 selectCardControl();
                 picker->pressed = control;
-                adjustColor(*control, event->pos());
+                if (*control == ColorControl::Screen) {
+                    setScreenButtonHovered(true);
+                    update(screenColorButton);
+                } else {
+                    adjustColor(*control, event->pos());
+                }
                 event->accept();
                 return;
             }
@@ -581,7 +611,10 @@ protected:
     void mouseMoveEvent(QGraphicsSceneMouseEvent *event) override
     {
         if (picker && picker->pressed) {
-            adjustColor(*picker->pressed, event->pos());
+            if (*picker->pressed == ColorControl::Screen)
+                setScreenButtonHovered(screenColorButton.contains(event->pos()));
+            else
+                adjustColor(*picker->pressed, event->pos());
             event->accept();
             return;
         }
@@ -597,7 +630,14 @@ protected:
     {
         if (event->button() == Qt::LeftButton && picker && picker->pressed) {
             const auto control = *std::exchange(picker->pressed, std::nullopt);
-            adjustColor(control, event->pos());
+            if (control == ColorControl::Screen) {
+                setScreenButtonHovered(false);
+                update(screenColorButton);
+                if (screenColorButton.contains(event->pos()) && screenColorRequested)
+                    screenColorRequested();
+            } else {
+                adjustColor(control, event->pos());
+            }
             event->accept();
             return;
         }
@@ -646,8 +686,12 @@ protected:
 
     bool sceneEvent(QEvent *event) override
     {
-        if (event->type() == QEvent::UngrabMouse && picker)
-            picker->pressed.reset();
+        if (event->type() == QEvent::UngrabMouse && picker) {
+            if (std::exchange(picker->pressed, std::nullopt) == ColorControl::Screen) {
+                setScreenButtonHovered(false);
+                update(screenColorButton);
+            }
+        }
         if (event->type() == QEvent::UngrabMouse && pressedControl) {
             pressedControl.reset();
             setHoveredControl({});
@@ -682,44 +726,88 @@ private:
         setFocus(Qt::MouseFocusReason);
     }
 
-    std::optional<ColorControl> colorControlAt(QPointF point) const
+    bool pickerControlsVisible() const
     {
         if (!picker)
-            return std::nullopt;
+            return false;
         const auto views = scene()->views();
-        if (!views.isEmpty() && views.first()->transform().m11() < 0.12)
+        return views.isEmpty() || views.first()->transform().m11() >= 0.12;
+    }
+
+    void setScreenButtonHovered(bool hovered)
+    {
+        if (picker->screenButtonHovered != hovered) {
+            picker->screenButtonHovered = hovered;
+            update(screenColorButton);
+        }
+    }
+
+    std::optional<int> colorModelAt(QPointF point) const
+    {
+        if (!pickerControlsVisible() || !colorModelTabs.contains(point))
             return std::nullopt;
+        return std::clamp(int((point.x() - colorModelTabs.left()) / (colorModelTabs.width() / 3)), 0, 2);
+    }
+
+    std::optional<ColorControl> colorControlAt(QPointF point) const
+    {
+        if (!pickerControlsVisible())
+            return std::nullopt;
+        if (screenColorButton.contains(point))
+            return ColorControl::Screen;
         if (colorPlane.contains(point))
             return ColorControl::Plane;
         if (hueStrip.adjusted(0, -4, 0, 4).contains(point))
             return ColorControl::Hue;
+        for (int i = 0; i < 3; ++i) {
+            if (componentTrack(i).adjusted(-5, -7, 5, 7).contains(point))
+                return componentControls[i];
+        }
         return std::nullopt;
     }
 
     void adjustColor(ColorControl control, QPointF point)
     {
-        qreal saturation = picker->color.hsvSaturationF();
-        qreal value = picker->color.valueF();
+        const ColorModel model = control == ColorControl::Hue || control == ColorControl::Plane ? ColorModel::Hsv : picker->model;
+        auto values = picker->selection.components(model);
+        const auto horizontal = [point](const QRectF &rect) {
+            return std::clamp((point.x() - rect.left()) / rect.width(), 0.0, 1.0);
+        };
         if (control == ColorControl::Hue) {
-            picker->hue = std::clamp((point.x() - hueStrip.left()) / hueStrip.width(), 0.0, 1.0);
+            values[0] = horizontal(hueStrip);
+        } else if (control == ColorControl::Plane) {
+            values[1] = horizontal(colorPlane);
+            values[2] = std::clamp((colorPlane.bottom() - point.y()) / colorPlane.height(), 0.0, 1.0);
         } else {
-            saturation = std::clamp((point.x() - colorPlane.left()) / colorPlane.width(), 0.0, 1.0);
-            value = std::clamp((colorPlane.bottom() - point.y()) / colorPlane.height(), 0.0, 1.0);
+            const int index = int(control) - int(ColorControl::First);
+            const double maximum = model == ColorModel::Rgb ? 255 : index == 0 ? 360 : 100;
+            values[index] = qRound(horizontal(componentTrack(index)) * maximum) / maximum;
         }
-        const QColor next = QColor::fromRgb(QColor::fromHsvF(std::fmod(picker->hue, 1.0), saturation, value).rgb());
-        if (next != picker->color) {
-            picker->color = next;
-            if (colorPicked)
-                colorPicked(next);
+        if (values != picker->selection.components(model)) {
+            picker->selection.setComponents(model, values);
+            publishPickerColor();
         }
+    }
+
+    void publishPickerColor()
+    {
+        if (colorPicked)
+            colorPicked(picker->selection.color());
         update();
     }
 
     void paintColorPicker(QPainter &painter) const
     {
+        const auto hsv = picker->selection.components(ColorModel::Hsv);
+        painter.setPen(colors.border);
+        const bool hovered = picker->screenButtonHovered;
+        painter.setBrush(hovered ? (picker->pressed == ColorControl::Screen ? colors.selection : colors.hover) : colors.surface);
+        painter.drawRoundedRect(screenColorButton, 4, 4);
+        const QRectF icon(screenColorButton.center() - QPointF(9, 9), QSizeF(18, 18));
+        paintWorkspaceIcon(painter, WorkspaceIcon::Color, icon, colors.text);
         QLinearGradient saturation(colorPlane.topLeft(), colorPlane.topRight());
         saturation.setColorAt(0, Qt::white);
-        saturation.setColorAt(1, QColor::fromHsvF(std::fmod(picker->hue, 1.0), 1, 1));
+        saturation.setColorAt(1, QColor::fromHsvF(std::fmod(hsv[0], 1.0), 1, 1));
         painter.setPen(Qt::NoPen);
         painter.setBrush(saturation);
         painter.drawRoundedRect(colorPlane, 4, 4);
@@ -736,9 +824,9 @@ private:
         painter.setBrush(hue);
         painter.drawRoundedRect(hueStrip, 4, 4);
 
-        const QPointF selection(colorPlane.left() + picker->color.hsvSaturationF() * colorPlane.width(),
-                                colorPlane.bottom() - picker->color.valueF() * colorPlane.height());
-        const qreal hueX = hueStrip.left() + picker->hue * hueStrip.width();
+        const QPointF selection(colorPlane.left() + hsv[1] * colorPlane.width(),
+                                colorPlane.bottom() - hsv[2] * colorPlane.height());
+        const qreal hueX = hueStrip.left() + hsv[0] * hueStrip.width();
         const QLineF marker(hueX, hueStrip.top() - 2, hueX, hueStrip.bottom() + 2);
         painter.setBrush(Qt::NoBrush);
         painter.setPen(QPen(Qt::black, 3));
@@ -748,15 +836,51 @@ private:
         painter.drawEllipse(selection, 5, 5);
         painter.drawLine(marker);
 
-        painter.setBrush(picker->color);
+        painter.setBrush(picker->selection.color());
         painter.setPen(colors.border);
         painter.drawRoundedRect(colorSwatch, 4, 4);
         painter.setPen(colors.text);
         const QRectF label(colorSwatch.right() + 8, colorSwatch.top(),
                            colorPlane.right() - colorSwatch.right() - 8, colorSwatch.height());
-        const QString text = formatColorText(picker->color, picker->outputFormat);
+        const QString text = formatColorText(picker->selection.color(), picker->outputFormat);
         painter.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
                          painter.fontMetrics().elidedText(text, Qt::ElideRight, label.width()));
+        paintColorComponents(painter);
+    }
+
+    void paintColorComponents(QPainter &painter) const
+    {
+        const ColorModel model = picker->model;
+        for (int i = 0; i < 3; ++i) {
+            const QRectF tab(colorModelTabs.left() + i * colorModelTabs.width() / 3, colorModelTabs.top(),
+                             colorModelTabs.width() / 3, colorModelTabs.height());
+            const bool active = sliderModels[i] == model;
+            painter.setPen(active ? Qt::NoPen : QPen(colors.border));
+            painter.setBrush(active ? colors.accent : colors.surface);
+            painter.drawRoundedRect(tab.adjusted(1, 0, -1, 0), 4, 4);
+            painter.setPen(active ? colors.onAccent : colors.text);
+            painter.drawText(tab, Qt::AlignCenter, sliderLabels[i]);
+        }
+        const auto values = picker->selection.components(model);
+        const QString letters = model == ColorModel::Rgb ? "RGB" : model == ColorModel::Hsv ? "HSV" : "HSL";
+        for (int i = 0; i < 3; ++i) {
+            const QRectF track = componentTrack(i);
+            const QPointF thumb(track.left() + track.width() * values[i], track.center().y());
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(colors.border);
+            painter.drawRoundedRect(track, 3, 3);
+            painter.setBrush(colors.accent);
+            painter.drawRoundedRect(QRectF(track.left(), track.top(), thumb.x() - track.left(), track.height()), 3, 3);
+            painter.setPen(QPen(colors.card, 1.5));
+            painter.drawEllipse(thumb, 5, 5);
+            painter.setPen(colors.text);
+            const QRectF row(colorModelTabs.left(), thumb.y() - 9, colorModelTabs.width(), 18);
+            painter.drawText(row, Qt::AlignLeft | Qt::AlignVCenter, letters.mid(i, 1));
+            QString number = QString::number(qRound(values[i] * (model == ColorModel::Rgb ? 255 : i == 0 ? 360 : 100)));
+            if (model != ColorModel::Rgb)
+                number += i == 0 ? QChar(0xb0) : QChar('%');
+            painter.drawText(row, Qt::AlignRight | Qt::AlignVCenter, number);
+        }
     }
 
     QRectF controlButton(ControlAction action) const
@@ -785,10 +909,6 @@ private:
         if (hoveredControl == action)
             return;
         hoveredControl = action;
-        if (action && controlCommandFor(*action, consoleState))
-            setCursor(Qt::PointingHandCursor);
-        else
-            unsetCursor();
         update();
     }
 
@@ -1198,8 +1318,11 @@ void Canvas::addNodeItem(const Node &node)
         item->recordingFollowChanged = [this, id = node.id](bool following) { Q_EMIT recordingFollowChanged(id, following); };
     if (item->definition.id == "control")
         item->controlActivated = [this, id = node.id](ControlAction action) { Q_EMIT controlActivated(id, action); };
-    if (item->definition.id == colorPickerType)
+    if (item->definition.id == colorPickerType) {
         item->colorPicked = [this, id = node.id](const QColor &color) { Q_EMIT colorPicked(id, color); };
+        item->colorFormatPicked = [this, id = node.id](const QString &format) { Q_EMIT colorFormatPicked(id, format); };
+        item->screenColorRequested = [this, id = node.id] { Q_EMIT screenColorRequested(id); };
+    }
     item->moved = [this, id = node.id](QPointF position) {
         graph.moveNode(id, position);
         updateEdges(id);
@@ -1353,6 +1476,18 @@ void Canvas::setControlState(const QUuid &id, ControlState state)
 {
     if (NodeItem *item = nodes.value(id); item && item->definition.id == "control")
         item->setControlState(state);
+}
+
+QString Canvas::colorPickerText(const QUuid &id, const QString &format) const
+{
+    const NodeItem *item = nodes.value(id);
+    return item ? item->pickerText(format) : QString();
+}
+
+void Canvas::setColorPickerColor(const QUuid &id, const QColor &color)
+{
+    if (NodeItem *item = nodes.value(id))
+        item->setPickerColor(color);
 }
 
 QString Canvas::nodeDisplayText(const QUuid &id) const
@@ -1700,8 +1835,12 @@ void Canvas::clearWaveformHover()
 void Canvas::updateWaveformHover(const QPoint &position)
 {
     auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(position));
-    if (node && !node->onResizeGrip(node->mapFromScene(mapToScene(position)))) {
-        const QPointF local = node->mapFromScene(mapToScene(position));
+    const QPointF local = node ? node->mapFromScene(mapToScene(position)) : QPointF();
+    const bool onResizeGrip = node && node->onResizeGrip(local);
+    const auto cursor = onResizeGrip ? Qt::SizeFDiagCursor : Qt::ArrowCursor;
+    if (viewport()->cursor().shape() != cursor)
+        viewport()->setCursor(cursor);
+    if (node && !onResizeGrip) {
         const WaveformHit hit = node->recordingHit(local);
         if (hit.region != WaveformRegion::None) {
             if (hoveredWaveform != node->id)
@@ -1709,13 +1848,10 @@ void Canvas::updateWaveformHover(const QPoint &position)
             hoveredWaveform = node->id;
             const qreal radius = std::clamp(18 / transform().m11(), 7.0, 36.0);
             node->setRecordingHover({hit, local, radius});
-            viewport()->setCursor(hit.region == WaveformRegion::TimeAxis ? Qt::SizeHorCursor
-                : hit.region == WaveformRegion::ValueAxis ? Qt::SizeVerCursor : Qt::CrossCursor);
             return;
         }
     }
     clearWaveformHover();
-    viewport()->setCursor(resizeGripAt(position) ? Qt::SizeFDiagCursor : Qt::ArrowCursor);
 }
 
 void Canvas::mousePressEvent(QMouseEvent *event)
@@ -1768,6 +1904,7 @@ void Canvas::mousePressEvent(QMouseEvent *event)
                     selectNode(node->id);
                 updateWaveformHover(position);
                 waveformDrag = WaveformDrag{node->id, hit, local};
+                viewport()->setCursor(hit.region == WaveformRegion::TimeAxis ? Qt::SizeHorCursor : Qt::SizeVerCursor);
                 event->accept();
                 return;
             }

@@ -5,6 +5,7 @@
 #include "imageviewer.h"
 #include "openmv.h"
 #include "scope.h"
+#include "screencolorpicker.h"
 #include "waveform.h"
 
 #include <QAction>
@@ -346,6 +347,19 @@ MainWindow::MainWindow(QWidget *parent)
     connect(canvas, &Canvas::controlActivated, &runner, &GraphRunner::activateControl);
     connect(canvas, &Canvas::colorPicked, this, [this](const QUuid &id, const QColor &color) {
         setParameter(id, colorPort, color.name());
+        if (inspectedNode == id) {
+            if (auto *line = inspectorDock->findChild<QLineEdit *>(colorPort)) {
+                const QString format = graph.node(id)->parameters.value(colorInputFormat).toString();
+                line->setText(canvas->colorPickerText(id, format));
+            }
+        }
+    });
+    connect(canvas, &Canvas::colorFormatPicked, this, [this](const QUuid &id, const QString &format) {
+        setParameter(id, colorInputFormat, format);
+    });
+    connect(canvas, &Canvas::screenColorRequested, this, [this](const QUuid &id) {
+        if (!pickScreenColor(this, [this, id](const QColor &color) { canvas->setColorPickerColor(id, color); }))
+            statusBar()->showMessage("无法读取屏幕像素。", 4500);
     });
     connect(canvas, &Canvas::textEditRequested, this, [this](const QUuid &id) {
         if (canvas->selectedNode() != id)
@@ -1003,8 +1017,7 @@ void MainWindow::refreshInspector()
             });
             editor = baud;
         } else if (node->type == colorPickerType && parameter.id == colorPort) {
-            auto *line = new QLineEdit(formatColorText(QColor(current.toString()),
-                node->parameters.value(colorInputFormat).toString()), formPane);
+            auto *line = new QLineEdit(canvas->colorPickerText(id, node->parameters.value(colorInputFormat).toString()), formPane);
             connect(line, &QLineEdit::editingFinished, this, [this, id, line] {
                 const Node *picker = graph.node(id);
                 if (!picker)
@@ -1012,12 +1025,11 @@ void MainWindow::refreshInspector()
                 const QString format = picker->parameters.value(colorInputFormat).toString();
                 const QColor color = parseColorText(line->text(), format);
                 if (!color.isValid()) {
-                    line->setText(formatColorText(QColor(picker->parameters.value(colorPort).toString()), format));
+                    line->setText(canvas->colorPickerText(id, format));
                     statusBar()->showMessage("颜色格式无效，请检查分量与取值范围。", 4500);
                     return;
                 }
-                setParameter(id, colorPort, color.name());
-                line->setText(formatColorText(QColor(color.name()), format));
+                canvas->setColorPickerColor(id, color);
             });
             editor = line;
         } else if (parameter.kind == ParameterKind::Color) {
@@ -1444,10 +1456,14 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
     const Node &node = *graph.node(id);
     runner.updateParameters(node);
     canvas->updateNodeSettings(node, removed);
-    if (inspectedNode == id && node.type == colorPickerType && (parameter == colorPort || parameter == colorInputFormat)) {
-        if (auto *line = inspectorLayout->parentWidget()->findChild<QLineEdit *>(colorPort))
-            line->setText(formatColorText(QColor(node.parameters.value(colorPort).toString()),
-                                          node.parameters.value(colorInputFormat).toString()));
+    if (inspectedNode == id && node.type == colorPickerType && parameter == colorInputFormat) {
+        const QString format = node.parameters.value(colorInputFormat).toString();
+        if (auto *combo = inspectorDock->findChild<QComboBox *>(colorInputFormat)) {
+            const QSignalBlocker hold(combo);
+            combo->setCurrentIndex(combo->findData(format));
+        }
+        if (auto *line = inspectorDock->findChild<QLineEdit *>(colorPort))
+            line->setText(canvas->colorPickerText(id, format));
     }
     if (parameter == "channels" && inspectedNode == id) {
         if (auto *trigger = inspectorLayout->parentWidget()->findChild<QDoubleSpinBox *>("triggerChannel")) {
