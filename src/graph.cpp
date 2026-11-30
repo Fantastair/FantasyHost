@@ -157,7 +157,8 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
     const auto input = target ? portDefinition(*moduleDefinition(target->type), target->parameters, false, to.port) : std::nullopt;
     if (!output || !input)
         return "请连接一个输出端口和一个输入端口。";
-    const bool scalarInput = input->type == DataType::Any && (output->type == DataType::Bytes || output->type == DataType::Number);
+    const bool scalarInput = input->type == DataType::Any
+        && (output->type == DataType::Bytes || output->type == DataType::Number || output->type == DataType::Color);
     const bool singleToBundle = input->type == DataType::Waveform && output->type == DataType::WaveformChannel;
     const bool imageInput = input->type == DataType::ImageOrBytes && (output->type == DataType::Image || output->type == DataType::Bytes);
     const bool switchInput = input->type == DataType::Switch

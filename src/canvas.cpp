@@ -1,4 +1,5 @@
 #include "canvas.h"
+#include "colorpicker.h"
 #include "imageviewer.h"
 #include "scope.h"
 #include "spectrum.h"
@@ -13,6 +14,7 @@
 #include <QHelpEvent>
 #include <QImage>
 #include <QKeyEvent>
+#include <QLinearGradient>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -43,11 +45,24 @@ constexpr qreal scopeFooter = 56;
 constexpr qreal textPaddingX = 14;
 constexpr qreal textPaddingY = 9;
 constexpr qreal textPortTop = 21;
+constexpr qreal textOutputGutter = 78;
 constexpr qreal maxTextWidth = 480;
 constexpr double initialRecordingSpan = 1.0;
 constexpr qreal controlTop = 51;
 constexpr qreal controlButtonSize = 34;
 constexpr qreal controlButtonGap = 8;
+constexpr QRectF colorPlane{15, 96, 210, 104};
+constexpr QRectF hueStrip{15, 212, 210, 14};
+constexpr QRectF colorSwatch{15, 237, 26, 17};
+
+enum class ColorControl { Plane, Hue };
+
+struct ColorPickerState {
+    QColor color;
+    QString outputFormat;
+    qreal hue = 0;
+    std::optional<ColorControl> pressed;
+};
 
 QFont displayFont()
 {
@@ -66,6 +81,8 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
 {
     if (definition.id == "control")
         return {210, controlTop + controlButtonSize + 13};
+    if (definition.id == colorPickerType)
+        return {240, 267};
     if (definition.resizable()) {
         if (customSize.isValid())
             return customSize;
@@ -115,6 +132,8 @@ public:
             capture = std::make_unique<ScopeCapture>();
         if (definition.recordsWaveform)
             recording = std::make_unique<WaveformRecording>();
+        if (definition.id == colorPickerType)
+            picker.emplace();
         if (definition.displaysText) {
             displayLayout.setFont(displayFont());
             displayLayout.setCacheEnabled(true);
@@ -126,7 +145,7 @@ public:
         }
         applySettings(node);
         setFlags(ItemIsMovable | ItemIsSelectable | ItemSendsGeometryChanges);
-        if (isConsole()) {
+        if (isConsole() || picker) {
             setAcceptHoverEvents(true);
             setFlag(ItemIsFocusable);
         }
@@ -255,11 +274,13 @@ public:
                 painter->setBrush(portColor(port.type, colors, port.id));
                 const qreal radius = definition.displaysText ? 4.5 : 5.5;
                 painter->drawEllipse(position, radius, radius);
-                if (definition.displaysText)
+                if (definition.displaysText && !output)
                     continue;
                 painter->setPen(colors.muted);
                 qreal labelWidth = resizable() && !definition.displaysImage && !output ? chartLeft() - 16 : cardWidth / 2 - 13;
-                if (output && port.type == DataType::WaveformChannel)
+                if (definition.displaysText)
+                    labelWidth = textOutputGutter - 12;
+                else if (output && port.type == DataType::WaveformChannel)
                     labelWidth = 32;
                 const QRectF label(output ? cardWidth - 13 - labelWidth : 12, position.y() - 9, labelWidth, 18);
                 painter->drawText(label, Qt::AlignVCenter | (output ? Qt::AlignRight : Qt::AlignLeft),
@@ -277,6 +298,8 @@ public:
             paintImage(*painter);
         else if (isConsole())
             paintControlConsole(*painter);
+        else if (picker)
+            paintColorPicker(*painter);
         else if (!definition.displaysText) {
             painter->setPen(failed ? colors.error : colors.muted);
             const QString label = shownStatus.isEmpty() ? (definition.manualOpen ? definition.closedStatus : QString("等待输入")) : shownStatus;
@@ -301,6 +324,15 @@ public:
             setHoveredControl({});
             pressedControl.reset();
             keyboardControl.reset();
+        }
+        if (picker) {
+            picker->outputFormat = node.parameters.value(colorOutputFormat).toString();
+            const QColor stored(node.parameters.value(colorPort).toString());
+            if (stored != picker->color) {
+                picker->color = stored;
+                if (stored.hsvHueF() >= 0)
+                    picker->hue = stored.hsvHueF();
+            }
         }
         const bool changed = nextPorts != inputPorts || nextOutputs != outputPorts;
         if (changed) {
@@ -401,6 +433,7 @@ public:
     std::function<void(QPointF)> moved;
     std::function<void(bool)> recordingFollowChanged;
     std::function<void(ControlAction)> controlActivated;
+    std::function<void(const QColor &)> colorPicked;
 
     qint64 recordingSamples() const { return recording ? recording->sampleCount() : 0; }
     bool recordingFollowing() const { return recording && followLatest; }
@@ -502,25 +535,38 @@ public:
 protected:
     void hoverMoveEvent(QGraphicsSceneHoverEvent *event) override
     {
-        setHoveredControl(controlAt(event->pos()));
+        if (picker) {
+            if (colorControlAt(event->pos()))
+                setCursor(Qt::CrossCursor);
+            else
+                unsetCursor();
+        } else {
+            setHoveredControl(controlAt(event->pos()));
+        }
         QGraphicsItem::hoverMoveEvent(event);
     }
 
     void hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override
     {
-        setHoveredControl({});
+        if (picker)
+            unsetCursor();
+        else
+            setHoveredControl({});
         QGraphicsItem::hoverLeaveEvent(event);
     }
 
     void mousePressEvent(QGraphicsSceneMouseEvent *event) override
     {
         if (event->button() == Qt::LeftButton) {
+            if (const auto control = colorControlAt(event->pos())) {
+                selectCardControl();
+                picker->pressed = control;
+                adjustColor(*control, event->pos());
+                event->accept();
+                return;
+            }
             if (const auto action = controlAt(event->pos())) {
-                if (!isSelected()) {
-                    scene()->clearSelection();
-                    setSelected(true);
-                }
-                setFocus(Qt::MouseFocusReason);
+                selectCardControl();
                 keyboardControl.reset();
                 pressedControl = action;
                 setHoveredControl(action);
@@ -534,6 +580,11 @@ protected:
 
     void mouseMoveEvent(QGraphicsSceneMouseEvent *event) override
     {
+        if (picker && picker->pressed) {
+            adjustColor(*picker->pressed, event->pos());
+            event->accept();
+            return;
+        }
         if (pressedControl) {
             setHoveredControl(controlAt(event->pos()));
             event->accept();
@@ -544,6 +595,12 @@ protected:
 
     void mouseReleaseEvent(QGraphicsSceneMouseEvent *event) override
     {
+        if (event->button() == Qt::LeftButton && picker && picker->pressed) {
+            const auto control = *std::exchange(picker->pressed, std::nullopt);
+            adjustColor(control, event->pos());
+            event->accept();
+            return;
+        }
         if (event->button() == Qt::LeftButton && pressedControl) {
             const auto action = *pressedControl;
             pressedControl.reset();
@@ -589,6 +646,8 @@ protected:
 
     bool sceneEvent(QEvent *event) override
     {
+        if (event->type() == QEvent::UngrabMouse && picker)
+            picker->pressed.reset();
         if (event->type() == QEvent::UngrabMouse && pressedControl) {
             pressedControl.reset();
             setHoveredControl({});
@@ -613,6 +672,92 @@ protected:
 
 private:
     bool isConsole() const { return definition.id == "control"; }
+
+    void selectCardControl()
+    {
+        if (!isSelected()) {
+            scene()->clearSelection();
+            setSelected(true);
+        }
+        setFocus(Qt::MouseFocusReason);
+    }
+
+    std::optional<ColorControl> colorControlAt(QPointF point) const
+    {
+        if (!picker)
+            return std::nullopt;
+        const auto views = scene()->views();
+        if (!views.isEmpty() && views.first()->transform().m11() < 0.12)
+            return std::nullopt;
+        if (colorPlane.contains(point))
+            return ColorControl::Plane;
+        if (hueStrip.adjusted(0, -4, 0, 4).contains(point))
+            return ColorControl::Hue;
+        return std::nullopt;
+    }
+
+    void adjustColor(ColorControl control, QPointF point)
+    {
+        qreal saturation = picker->color.hsvSaturationF();
+        qreal value = picker->color.valueF();
+        if (control == ColorControl::Hue) {
+            picker->hue = std::clamp((point.x() - hueStrip.left()) / hueStrip.width(), 0.0, 1.0);
+        } else {
+            saturation = std::clamp((point.x() - colorPlane.left()) / colorPlane.width(), 0.0, 1.0);
+            value = std::clamp((colorPlane.bottom() - point.y()) / colorPlane.height(), 0.0, 1.0);
+        }
+        const QColor next = QColor::fromRgb(QColor::fromHsvF(std::fmod(picker->hue, 1.0), saturation, value).rgb());
+        if (next != picker->color) {
+            picker->color = next;
+            if (colorPicked)
+                colorPicked(next);
+        }
+        update();
+    }
+
+    void paintColorPicker(QPainter &painter) const
+    {
+        QLinearGradient saturation(colorPlane.topLeft(), colorPlane.topRight());
+        saturation.setColorAt(0, Qt::white);
+        saturation.setColorAt(1, QColor::fromHsvF(std::fmod(picker->hue, 1.0), 1, 1));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(saturation);
+        painter.drawRoundedRect(colorPlane, 4, 4);
+
+        QLinearGradient value(colorPlane.topLeft(), colorPlane.bottomLeft());
+        value.setColorAt(0, Qt::transparent);
+        value.setColorAt(1, Qt::black);
+        painter.setBrush(value);
+        painter.drawRoundedRect(colorPlane, 4, 4);
+
+        QLinearGradient hue(hueStrip.topLeft(), hueStrip.topRight());
+        for (int stop = 0; stop <= 6; ++stop)
+            hue.setColorAt(stop / 6.0, QColor::fromHsvF((stop % 6) / 6.0, 1, 1));
+        painter.setBrush(hue);
+        painter.drawRoundedRect(hueStrip, 4, 4);
+
+        const QPointF selection(colorPlane.left() + picker->color.hsvSaturationF() * colorPlane.width(),
+                                colorPlane.bottom() - picker->color.valueF() * colorPlane.height());
+        const qreal hueX = hueStrip.left() + picker->hue * hueStrip.width();
+        const QLineF marker(hueX, hueStrip.top() - 2, hueX, hueStrip.bottom() + 2);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(Qt::black, 3));
+        painter.drawEllipse(selection, 5, 5);
+        painter.drawLine(marker);
+        painter.setPen(QPen(Qt::white, 1.5));
+        painter.drawEllipse(selection, 5, 5);
+        painter.drawLine(marker);
+
+        painter.setBrush(picker->color);
+        painter.setPen(colors.border);
+        painter.drawRoundedRect(colorSwatch, 4, 4);
+        painter.setPen(colors.text);
+        const QRectF label(colorSwatch.right() + 8, colorSwatch.top(),
+                           colorPlane.right() - colorSwatch.right() - 8, colorSwatch.height());
+        const QString text = formatColorText(picker->color, picker->outputFormat);
+        painter.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
+                         painter.fontMetrics().elidedText(text, Qt::ElideRight, label.width()));
+    }
 
     QRectF controlButton(ControlAction action) const
     {
@@ -775,8 +920,10 @@ private:
     void fitDisplayText()
     {
         const qreal contentHeight = displayContent.height() + 2 * textPaddingY;
-        const qreal portHeight = inputPorts.isEmpty() ? 0 : textPortTop + portSpacing * (inputPorts.size() - 1) + textPaddingY;
-        setCardSize({displayContent.width() + 2 * textPaddingX, std::max(contentHeight, portHeight)});
+        const qsizetype portCount = std::max(inputPorts.size(), outputPorts.size());
+        const qreal portHeight = portCount == 0 ? 0 : textPortTop + portSpacing * (portCount - 1) + textPaddingY;
+        const qreal width = displayContent.width() + 2 * textPaddingX + (outputPorts.isEmpty() ? 0 : textOutputGutter);
+        setCardSize({width, std::max(contentHeight, portHeight)});
     }
 
     void paintPlot(QPainter &painter) const
@@ -854,6 +1001,7 @@ private:
     std::optional<ControlAction> hoveredControl;
     std::optional<ControlAction> pressedControl;
     std::optional<ControlAction> keyboardControl;
+    std::optional<ColorPickerState> picker;
     QSizeF dimensions;
     std::unique_ptr<ScopeCapture> capture;
     std::unique_ptr<WaveformRecording> recording;
@@ -1050,6 +1198,8 @@ void Canvas::addNodeItem(const Node &node)
         item->recordingFollowChanged = [this, id = node.id](bool following) { Q_EMIT recordingFollowChanged(id, following); };
     if (item->definition.id == "control")
         item->controlActivated = [this, id = node.id](ControlAction action) { Q_EMIT controlActivated(id, action); };
+    if (item->definition.id == colorPickerType)
+        item->colorPicked = [this, id = node.id](const QColor &color) { Q_EMIT colorPicked(id, color); };
     item->moved = [this, id = node.id](QPointF position) {
         graph.moveNode(id, position);
         updateEdges(id);
@@ -1330,9 +1480,13 @@ void Canvas::flushSamples()
 {
     for (const QUuid &id : std::as_const(dirtyNodes)) {
         if (NodeItem *item = nodes.value(id)) {
+            const QSizeF size = item->card().size();
             item->presentValues();
-            if (item->definition.displaysText)
+            if (item->definition.displaysText) {
+                if (size != item->card().size())
+                    updateEdges(id);
                 Q_EMIT displayTextPresented(id, item->displayText());
+            }
             if (item->definition.recordsWaveform)
                 Q_EMIT recordingUpdated(id, item->recordingSamples());
         }
@@ -1620,6 +1774,20 @@ void Canvas::mousePressEvent(QMouseEvent *event)
         }
     }
     QGraphicsView::mousePressEvent(event);
+}
+
+void Canvas::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    const QPoint point = event->position().toPoint();
+    if (event->button() == Qt::LeftButton && panButton == Qt::NoButton && !spaceHeld && !wireStart && !portAt(point)) {
+        auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(point));
+        if (node && node->definition.displaysText) {
+            Q_EMIT textEditRequested(node->id);
+            event->accept();
+            return;
+        }
+    }
+    QGraphicsView::mouseDoubleClickEvent(event);
 }
 
 void Canvas::mouseMoveEvent(QMouseEvent *event)

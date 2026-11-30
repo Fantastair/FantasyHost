@@ -1,4 +1,5 @@
 #include "openmv.h"
+#include "colorpicker.h"
 
 #include <QBuffer>
 #include <QElapsedTimer>
@@ -97,16 +98,12 @@ std::optional<int> rgbSignal(const Packet &packet, int manual)
     } else if (const auto *command = std::get_if<ControlCommand>(&packet)) {
         return *command == ControlCommand::Start || *command == ControlCommand::Resume ? manual : 0;
     } else if (const auto *bytes = std::get_if<QByteArray>(&packet)) {
-        QByteArray text = bytes->trimmed().toLower();
+        const QByteArray text = bytes->trimmed().toLower();
         if (text == "on" || text == "off")
             return text == "on" ? manual : 0;
-        if (text.startsWith("0x"))
-            text = '#' + text.mid(2);
-        if (text.size() == 7 && text.startsWith('#')) {
-            const QColor color(QString::fromLatin1(text));
-            if (color.isValid())
-                return color.rgb() & rgbBits;
-        }
+        const QColor color = parseColorText(QString::fromLatin1(text));
+        if (color.isValid())
+            return color.rgb() & rgbBits;
     }
     return std::nullopt;
 }

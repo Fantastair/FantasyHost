@@ -61,6 +61,8 @@ Q_SIGNALS:
     void recordingFollowChanged(const QUuid &id, bool following);
     void recordingViewportChanged(const QUuid &id);
     void controlActivated(const QUuid &id, ControlAction action);
+    void colorPicked(const QUuid &id, const QColor &color);
+    void textEditRequested(const QUuid &id);
 #ifdef FANTASYHOST_OPENGL
     void openGLViewportChanged(bool enabled);
 #endif
@@ -71,6 +73,7 @@ protected:
     void drawForeground(QPainter *painter, const QRectF &) override;
     void wheelEvent(QWheelEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;

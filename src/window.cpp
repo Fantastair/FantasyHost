@@ -1,6 +1,7 @@
 #include "window.h"
 
 #include "canvas.h"
+#include "colorpicker.h"
 #include "imageviewer.h"
 #include "openmv.h"
 #include "scope.h"
@@ -36,6 +37,7 @@
 #include <QScreen>
 #include <QSerialPortInfo>
 #include <QSettings>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -46,6 +48,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QThread>
+#include <QTextCursor>
 #include <QVBoxLayout>
 #include <QtMath>
 #include <memory>
@@ -93,7 +96,7 @@ const QString windowMaximizedSetting = "windowMaximized";
 const QString windowLayoutSetting = "windowLayout";
 constexpr qsizetype serialPreviewLimit = 16 * 1024;
 const QMap<QString, WorkspaceIcon> moduleIcons{
-    {"control", WorkspaceIcon::Control},
+    {"control", WorkspaceIcon::Control}, {colorPickerType, WorkspaceIcon::Color},
     {"serial", WorkspaceIcon::Serial}, {openMvType, WorkspaceIcon::Camera}, {imageViewerType, WorkspaceIcon::Image},
     {"scope", WorkspaceIcon::Waveform},
     {"recorder", WorkspaceIcon::Recorder}, {"text", WorkspaceIcon::Text},
@@ -341,6 +344,17 @@ MainWindow::MainWindow(QWidget *parent)
     connect(canvas, &Canvas::graphChanged, this, &MainWindow::markModified);
     connect(canvas, &Canvas::topologyChanged, this, [this] { runner.sync(graph); });
     connect(canvas, &Canvas::controlActivated, &runner, &GraphRunner::activateControl);
+    connect(canvas, &Canvas::colorPicked, this, [this](const QUuid &id, const QColor &color) {
+        setParameter(id, colorPort, color.name());
+    });
+    connect(canvas, &Canvas::textEditRequested, this, [this](const QUuid &id) {
+        if (canvas->selectedNode() != id)
+            canvas->selectNode(id);
+        inspectorDock->show();
+        inspectorDock->raise();
+        if (auto *editor = inspectorDock->findChild<QPlainTextEdit *>("textTemplateInput"))
+            editor->setFocus(Qt::MouseFocusReason);
+    });
     connect(&runner, &GraphRunner::controlStateChanged, canvas, &Canvas::setControlState);
     connect(canvas, &Canvas::selectionChanged, this, &MainWindow::refreshInspector);
     connect(canvas, &Canvas::message, this, [this](const QString &text) { statusBar()->showMessage(text, 4500); });
@@ -988,6 +1002,24 @@ void MainWindow::refreshInspector()
                     baud->setEditText(QString::number(node->parameters.value("baud").toInt()));
             });
             editor = baud;
+        } else if (node->type == colorPickerType && parameter.id == colorPort) {
+            auto *line = new QLineEdit(formatColorText(QColor(current.toString()),
+                node->parameters.value(colorInputFormat).toString()), formPane);
+            connect(line, &QLineEdit::editingFinished, this, [this, id, line] {
+                const Node *picker = graph.node(id);
+                if (!picker)
+                    return;
+                const QString format = picker->parameters.value(colorInputFormat).toString();
+                const QColor color = parseColorText(line->text(), format);
+                if (!color.isValid()) {
+                    line->setText(formatColorText(QColor(picker->parameters.value(colorPort).toString()), format));
+                    statusBar()->showMessage("颜色格式无效，请检查分量与取值范围。", 4500);
+                    return;
+                }
+                setParameter(id, colorPort, color.name());
+                line->setText(formatColorText(QColor(color.name()), format));
+            });
+            editor = line;
         } else if (parameter.kind == ParameterKind::Color) {
             auto *button = new QPushButton(formPane);
             showColor(*button, QColor(current.toString()));
@@ -1093,15 +1125,37 @@ QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node,
     editor->setObjectName("textTemplateInput");
     editor->setAccessibleName(parameter.label);
     editor->setPlaceholderText("例如 温度 {temperature} °C");
-    editor->setFixedHeight(112);
+    editor->setFixedHeight(91);
     editor->setPlainText(textTemplateDrafts.value(id, node.parameters.value(key).toString()));
     layout->addWidget(editor);
 
     auto *limitMessage = wrappedLabel(QString("模板长度最多 %1 个字符。").arg(limit), section);
     layout->addWidget(limitMessage);
-    auto *apply = new QPushButton("应用模板", section);
+    auto *actions = new QHBoxLayout;
+    auto *insert = new QPushButton("插入常量", section);
+    insert->setObjectName("insertTextConstant");
+    actions->addWidget(insert);
+    auto *apply = new QPushButton("应用", section);
     apply->setObjectName("applyTextTemplate");
-    layout->addWidget(apply);
+    apply->setToolTip("Ctrl+Enter");
+    actions->addWidget(apply);
+    layout->addLayout(actions);
+
+    connect(insert, &QPushButton::clicked, editor, [editor] {
+        QTextCursor cursor = editor->textCursor();
+        if (editor->toPlainText() == "{value}")
+            cursor.select(QTextCursor::Document);
+        cursor.insertText("{value=42}");
+        cursor.movePosition(QTextCursor::Left);
+        cursor.movePosition(QTextCursor::Left, QTextCursor::KeepAnchor, 2);
+        editor->setTextCursor(cursor);
+        editor->setFocus(Qt::OtherFocusReason);
+    });
+    auto *shortcut = new QShortcut(editor);
+    shortcut->setKeys({QKeySequence(Qt::CTRL | Qt::Key_Return), QKeySequence(Qt::CTRL | Qt::Key_Enter)});
+    shortcut->setContext(Qt::WidgetShortcut);
+    shortcut->setAutoRepeat(false);
+    connect(shortcut, &QShortcut::activated, apply, &QPushButton::click);
 
     const auto refresh = [this, id, key, limit, editor, limitMessage, apply] {
         const Node *current = graph.node(id);
@@ -1113,13 +1167,25 @@ QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node,
             textTemplateDrafts.insert(id, text);
         else
             textTemplateDrafts.remove(id);
+        const bool canSend = !modified && !modulePorts(*moduleDefinition(current->type), current->parameters, true).isEmpty();
         limitMessage->setVisible(text.size() > limit);
-        apply->setEnabled(modified && text.size() <= limit);
+        apply->setText(canSend ? "重新输出" : "应用");
+        apply->setEnabled((modified && text.size() <= limit) || canSend);
     };
     connect(editor, &QPlainTextEdit::textChanged, this, refresh);
     connect(apply, &QPushButton::clicked, this, [this, id, key, editor, refresh] {
-        setParameter(id, key, editor->toPlainText());
-        refresh();
+        const Node *current = graph.node(id);
+        if (!current)
+            return;
+        const QString text = editor->toPlainText();
+        if (current->parameters.value(key) == text) {
+            runner.republishOutputs(id);
+        } else {
+            const QPointer<QPlainTextEdit> field(editor);
+            setParameter(id, key, text);
+            if (field)
+                refresh();
+        }
     });
     refresh();
 
@@ -1128,7 +1194,7 @@ QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node,
     textDisplayPreview->setObjectName("textDisplayPreview");
     textDisplayPreview->setAccessibleName("显示预览");
     textDisplayPreview->setReadOnly(true);
-    textDisplayPreview->setFixedHeight(110);
+    textDisplayPreview->setFixedHeight(74);
     layout->addWidget(textDisplayPreview);
     return section;
 }
@@ -1378,6 +1444,11 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
     const Node &node = *graph.node(id);
     runner.updateParameters(node);
     canvas->updateNodeSettings(node, removed);
+    if (inspectedNode == id && node.type == colorPickerType && (parameter == colorPort || parameter == colorInputFormat)) {
+        if (auto *line = inspectorLayout->parentWidget()->findChild<QLineEdit *>(colorPort))
+            line->setText(formatColorText(QColor(node.parameters.value(colorPort).toString()),
+                                          node.parameters.value(colorInputFormat).toString()));
+    }
     if (parameter == "channels" && inspectedNode == id) {
         if (auto *trigger = inspectorLayout->parentWidget()->findChild<QDoubleSpinBox *>("triggerChannel")) {
             const QSignalBlocker hold(trigger);
@@ -1396,7 +1467,7 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
         QTimer::singleShot(0, this, [this, id] { if (id == inspectedNode) refreshInspector(); });
     if (!removed.isEmpty()) {
         runner.sync(graph);
-        statusBar()->showMessage(QString("已移除 %1 条不再对应输入端口的连线。").arg(removed.size()), 6500);
+        statusBar()->showMessage(QString("端口已变更，已移除 %1 条连线。").arg(removed.size()), 6500);
     }
     markModified();
 }

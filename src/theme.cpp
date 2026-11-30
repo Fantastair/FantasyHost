@@ -239,6 +239,11 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
         polyline({{3, 5}, {8, 9}, {3, 13}, {3, 5}});
         p.drawRect(QRectF(11, 6.5, 5, 5));
         break;
+    case WorkspaceIcon::Color:
+        polyline({{9, 5}, {12, 2}, {16, 6}, {13, 9}});
+        p.drawLine(QPointF(8, 4), QPointF(14, 10));
+        polyline({{9, 6}, {4, 11}, {3, 15}, {7, 14}, {12, 9}});
+        break;
     case WorkspaceIcon::Play:
         p.setBrush(p.pen().color());
         p.setPen(Qt::NoPen);

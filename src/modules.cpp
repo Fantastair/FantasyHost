@@ -1,4 +1,5 @@
 #include "modules.h"
+#include "colorpicker.h"
 #include "imageviewer.h"
 #include "openmv.h"
 
@@ -431,6 +432,7 @@ const QList<ModuleDefinition> &moduleDefinitions()
             choice("controlMode", "控制模式", "basic", {{"basic", "启动 / 停止"},
                 {"extended", "启动 / 暂停 / 继续 / 停止"}}, true),
         }, &create<ControlConsole>},
+        colorPickerDefinition(),
         {"serial", "串口收发", "向串口发送字节，并将收到的字节输出到画布。",
          {{"in", "发送", DataType::Bytes}}, {{"out", "接收", DataType::Bytes}}, {
             {"port", "串口", ParameterKind::SerialPort, QString(), 0, 0, 0, false, false, {}},

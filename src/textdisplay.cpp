@@ -32,14 +32,20 @@ public:
                 while (end < source.size() && source[end] != '{' && source[end] != '}' && source[end] != '\n' && source[end] != '\r')
                     ++end;
                 if (end < source.size() && source[end] == '}') {
-                    const QStringView candidate = source.sliced(i + 1, end - i - 1).trimmed();
-                    if (isName(candidate)) {
+                    const QStringView candidate = source.sliced(i + 1, end - i - 1);
+                    const qsizetype equal = candidate.indexOf('=');
+                    const QStringView identifier = (equal < 0 ? candidate : candidate.first(equal)).trimmed();
+                    if (isName(identifier)) {
                         if (!literal.isEmpty()) {
                             parts.append({std::move(literal), {}});
                             literal.clear();
                         }
-                        const QString name = candidate.toString();
-                        if (!seen.contains(name)) {
+                        const QString name = identifier.toString();
+                        if (equal >= 0) {
+                            if (!constants.contains(name))
+                                outputs.append(name);
+                            constants.insert(name, candidate.sliced(equal + 1).trimmed().toString());
+                        } else if (!seen.contains(name)) {
                             seen.insert(name);
                             names.append(name);
                         }
@@ -54,16 +60,21 @@ public:
         }
         if (!literal.isEmpty())
             parts.append({std::move(literal), {}});
+        names.removeIf([this](const QString &name) { return constants.contains(name); });
     }
 
     const QList<QString> &placeholders() const { return names; }
+    const QList<QString> &constantNames() const { return outputs; }
+    const QHash<QString, QString> &constantValues() const { return constants; }
 
     QString render(const QHash<QString, QString> &values) const
     {
         QString result;
         for (const Part &part : parts) {
-            const auto value = part.name.isEmpty() ? values.cend() : values.constFind(part.name);
-            const QString &segment = value == values.cend() ? part.text : value.value();
+            const auto constant = constants.constFind(part.name);
+            const auto value = values.constFind(part.name);
+            const QString &segment = constant != constants.cend() ? constant.value()
+                : value != values.cend() ? value.value() : part.text;
             const qsizetype room = maxDisplayLength - result.size();
             if (segment.size() <= room) {
                 result += segment;
@@ -90,11 +101,22 @@ private:
     struct Part { QString text; QString name; };
     QList<Part> parts;
     QList<QString> names;
+    QList<QString> outputs;
+    QHash<QString, QString> constants;
 };
 
 class TextDisplay final : public Module {
 public:
     explicit TextDisplay(ModuleCallbacks callbacks) : Module(std::move(callbacks)) {}
+
+    std::optional<Packet> currentOutput(const QString &port) const override
+    {
+        const auto &constants = format.constantValues();
+        const auto value = constants.constFind(port);
+        if (value == constants.cend())
+            return std::nullopt;
+        return Packet{value->toUtf8()};
+    }
 
     void receive(const QString &port, const Packet &packet) override
     {
@@ -109,6 +131,9 @@ public:
         } else if (const auto *number = std::get_if<double>(&packet)) {
             decoders.erase(port);
             value = QString::number(*number, 'g', 15);
+        } else if (const auto *color = std::get_if<QColor>(&packet); color && color->isValid()) {
+            decoders.erase(port);
+            value = color->name().toUpper();
         } else
             return;
         if (value.size() > maxDisplayLength + 1)
@@ -130,6 +155,7 @@ public:
 private:
     void parametersChanged(const QJsonObject &) override
     {
+        const auto previousConstants = format.constantValues();
         const QString text = parameters.value(templateKey).toString();
         format = TextTemplate(text);
         const auto &names = format.placeholders();
@@ -139,6 +165,15 @@ private:
         for (auto it = decoders.begin(); it != decoders.end();)
             it = ports.contains(it->first) ? std::next(it) : decoders.erase(it);
         publishText();
+        if (io.publish) {
+            const auto &constants = format.constantValues();
+            for (const QString &name : format.constantNames()) {
+                const QString &value = constants.constFind(name).value();
+                const auto previous = previousConstants.constFind(name);
+                if (previous == previousConstants.cend() || previous.value() != value)
+                    io.publish(name, value.toUtf8());
+            }
+        }
     }
 
     void publishText() const { io.displayText(format.render(values)); }
@@ -158,13 +193,23 @@ QList<PortDefinition> textInputs(const QJsonObject &parameters)
         inputs.append({name, name, DataType::Any});
     return inputs;
 }
+
+QList<PortDefinition> textOutputs(const QJsonObject &parameters)
+{
+    const QString source = parameters.value(templateKey).toString();
+    const TextTemplate format(source);
+    QList<PortDefinition> outputs;
+    for (const QString &name : format.constantNames())
+        outputs.append({name, name, DataType::Bytes});
+    return outputs;
+}
 }
 
 ModuleDefinition textDisplayDefinition()
 {
-    return {"text", "文本显示", "使用 {name} 创建输入端口并在卡片上显示收到的数据。", {}, {}, {
+    return {"text", "文本显示", "用 {name} 显示输入，用 {value=42} 输出常量。", {}, {}, {
         {templateKey, "文本模板", ParameterKind::TextTemplate, "{value}", 0, maxTemplateLength, 0, true, true, {}},
     }, [](ModuleCallbacks callbacks) -> std::unique_ptr<Module> {
         return std::make_unique<TextDisplay>(std::move(callbacks));
-    }, &textInputs, false, false, true};
+    }, &textInputs, false, false, true, false, &textOutputs};
 }

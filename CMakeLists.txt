@@ -12,6 +12,7 @@ qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/graph.cpp src/graph.h
     src/modules.cpp src/modules.h
+    src/colorpicker.cpp src/colorpicker.h
     src/openmv.cpp src/openmv.h
     src/openmvsettings.cpp
     src/imageviewer.cpp src/imageviewer.h

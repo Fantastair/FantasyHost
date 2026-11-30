@@ -27,7 +27,7 @@ void GraphRunner::sync(const Graph &graph)
     }
 
     QMultiHash<QUuid, QString> inputsToReset;
-    QMultiHash<QUuid, QString> outputsToReplay;
+    QList<Connection> connectionsToReplay;
     const auto addEndpoint = [](QMultiHash<QUuid, QString> &endpoints, const Endpoint &endpoint) {
         if (!endpoints.contains(endpoint.node, endpoint.port))
             endpoints.insert(endpoint.node, endpoint.port);
@@ -45,20 +45,21 @@ void GraphRunner::sync(const Graph &graph)
             if (moduleDefinition(graph.node(edge.from.node)->type)->recordsWaveform)
                 waveformSources.insert(edge.from.node);
             else
-                addEndpoint(outputsToReplay, edge.from);
+                connectionsToReplay.append(edge);
         }
         routes.insert(edge.from.node, edge);
     }
     connections = graph.connections();
     for (auto target = inputsToReset.cbegin(); target != inputsToReset.cend(); ++target)
         resetInput({target.key(), target.value()});
-    for (auto source = outputsToReplay.cbegin(); source != outputsToReplay.cend(); ++source) {
-        const auto entry = modules.find(source.key());
+    for (const Connection &edge : std::as_const(connectionsToReplay)) {
+        const auto entry = modules.find(edge.from.node);
         if (entry != modules.end() && entry->second.active && !entry->second.closing) {
-            if (const auto packet = entry->second.module->currentOutput(source.value()))
-                publish(source.key(), source.value(), *packet);
+            if (const auto packet = entry->second.module->currentOutput(edge.from.port))
+                pending.enqueue({edge.to, *packet});
         }
     }
+    deliverPending();
     for (const QUuid &source : waveformSources)
         Q_EMIT waveformRequested(source);
 }
@@ -115,6 +116,19 @@ bool GraphRunner::open(const QUuid &id, QString &error)
     entry.active = true;
     entry.session = ++nextSession;
     resetOutputs(id);
+
+    // A connected color is a level, so the device needs the latest value when it opens.
+    for (const Connection &connection : std::as_const(connections)) {
+        if (connection.to.node != id)
+            continue;
+        const auto source = modules.find(connection.from.node);
+        if (source == modules.end() || !source->second.active || source->second.closing)
+            continue;
+        const auto packet = source->second.module->currentOutput(connection.from.port);
+        if (packet && std::holds_alternative<QColor>(*packet))
+            pending.enqueue({connection.to, *packet});
+    }
+    deliverPending();
     return true;
 }
 
@@ -142,6 +156,19 @@ void GraphRunner::updateParameters(const Node &node)
     const auto found = modules.find(node.id);
     if (found != modules.end())
         found->second.module->setParameters(node.parameters);
+}
+
+void GraphRunner::republishOutputs(const QUuid &id)
+{
+    const auto entry = modules.find(id);
+    if (entry == modules.end() || !entry->second.active || entry->second.closing)
+        return;
+    const auto range = routes.equal_range(id);
+    for (auto route = range.first; route != range.second; ++route) {
+        if (const auto packet = entry->second.module->currentOutput(route->from.port))
+            pending.enqueue({route->to, *packet});
+    }
+    deliverPending();
 }
 
 bool GraphRunner::applyParameters(const QUuid &id, QString &error)
@@ -215,6 +242,11 @@ void GraphRunner::publish(const QUuid &id, const QString &output, const Packet &
         if (route->from.port == output)
             pending.enqueue({route->to, packet});
     }
+    deliverPending();
+}
+
+void GraphRunner::deliverPending()
+{
     if (delivering)
         return;
 

@@ -21,6 +21,7 @@ public:
     void close(const QUuid &id);
     bool isOpen(const QUuid &id) const;
     void updateParameters(const Node &node);
+    void republishOutputs(const QUuid &id);
     bool applyParameters(const QUuid &id, QString &error);
     bool hasWaveformReceivers(const QUuid &id) const;
     void publishWaveform(const QUuid &id, const WaveformPacket &packet);
@@ -56,6 +57,7 @@ private:
 
     void add(const Node &node);
     void publish(const QUuid &id, const QString &output, const Packet &packet);
+    void deliverPending();
     void resetInput(const Endpoint &target);
     void resetOutputs(const QUuid &source, const QString &output = {});
     void setStatus(const QUuid &id, const QString &status);
