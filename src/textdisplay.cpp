@@ -1,10 +1,15 @@
 #include "textdisplay.h"
 
+#include "filemodule.h"
 #include "modules.h"
 
+#include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHash>
 #include <QSet>
 #include <QStringConverter>
+#include <QtConcurrentRun>
 #include <algorithm>
 #include <iterator>
 #include <map>
@@ -105,9 +110,9 @@ private:
     QHash<QString, QString> constants;
 };
 
-class TextDisplay final : public Module {
+class FormattedText final : public Module {
 public:
-    explicit TextDisplay(ModuleCallbacks callbacks) : Module(std::move(callbacks)) {}
+    explicit FormattedText(ModuleCallbacks callbacks) : Module(std::move(callbacks)) {}
 
     std::optional<Packet> currentOutput(const QString &port) const override
     {
@@ -184,6 +189,109 @@ private:
     std::map<QString, QStringDecoder> decoders;
 };
 
+struct TextFile {
+    QString contents;
+    QString error;
+    bool truncated = false;
+};
+
+TextFile readTextFile(const QString &path)
+{
+    constexpr qint64 maxBytes = 256 * 1024;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {{}, file.errorString()};
+    QByteArray bytes = file.read(maxBytes + 1);
+    if (file.error() != QFile::NoError)
+        return {{}, file.errorString()};
+    const bool truncated = bytes.size() > maxBytes;
+    if (truncated)
+        bytes.chop(1);
+    QStringDecoder decoder(QStringConverter::encodingForData(bytes).value_or(QStringConverter::Utf8));
+    QString text = decoder(bytes);
+    if (truncated)
+        text += QStringLiteral("\n…");
+    return {std::move(text), {}, truncated};
+}
+
+class TextDisplay final : public Module {
+public:
+    explicit TextDisplay(ModuleCallbacks callbacks) : Module(std::move(callbacks))
+    {
+        QObject::connect(&fileText, &QFutureWatcher<TextFile>::finished, &fileText, [this] {
+            if (path.isEmpty() || fileText.future().resultCount() == 0)
+                return;
+            const TextFile result = fileText.result();
+            const QString name = QFileInfo(path).fileName();
+            if (!result.error.isEmpty()) {
+                io.report(QString("无法读取 %1：%2").arg(name, result.error));
+                return;
+            }
+            io.displayText(result.contents);
+            io.report(result.truncated ? QString("%1 · 前 256 KiB").arg(name)
+                : result.contents.isEmpty() ? QString("%1 · 空文件").arg(name) : name);
+        });
+    }
+
+    void receive(const QString &port, const Packet &packet) override
+    {
+        if (port != textInputPort)
+            return;
+        if (const auto *reference = std::get_if<FileReference>(&packet)) {
+            loadFile(reference->path);
+            return;
+        }
+        const auto *bytes = std::get_if<QByteArray>(&packet);
+        if (!bytes)
+            return;
+        const QString decoded = decoder(*bytes);
+        if (decoded.isEmpty())
+            return;
+        liveText += decoded;
+        if (liveText.size() > maxDisplayLength) {
+            liveText.remove(0, liveText.size() - maxDisplayLength);
+            if (liveText.front().isLowSurrogate())
+                liveText.remove(0, 1);
+        }
+        io.displayText(liveText);
+        io.report("实时文本");
+    }
+
+    void resetInput(const QString &port) override
+    {
+        if (port != textInputPort)
+            return;
+        if (!path.isEmpty()) {
+            path.clear();
+            fileText.setFuture(QFuture<TextFile>{});
+        }
+        liveText.clear();
+        decoder.resetState();
+        io.displayText({});
+        io.report("等待输入");
+    }
+
+private:
+    void loadFile(const QString &nextPath)
+    {
+        if (nextPath == path)
+            return;
+        if (nextPath.isEmpty()) {
+            resetInput(textInputPort);
+            return;
+        }
+        path = nextPath;
+        io.displayText({});
+        io.report(QString("正在读取 %1…").arg(QFileInfo(path).fileName()));
+        fileText.setFuture(QtConcurrent::run(readTextFile, nextPath));
+    }
+
+    QString path;
+    QString liveText;
+    QStringDecoder decoder{QStringConverter::Utf8};
+    QFutureWatcher<TextFile> fileText;
+};
+
 QList<PortDefinition> textInputs(const QJsonObject &parameters)
 {
     const QString source = parameters.value(templateKey).toString();
@@ -205,11 +313,24 @@ QList<PortDefinition> textOutputs(const QJsonObject &parameters)
 }
 }
 
-ModuleDefinition textDisplayDefinition()
+ModuleDefinition formattedTextDefinition()
 {
-    return {"text", "文本显示", "用 {name} 显示输入，用 {value=42} 输出常量。", {}, {}, {
+    return {formattedTextType, "格式化文本", "用 {name} 显示输入，用 {value=42} 输出常量。", {}, {}, {
         {templateKey, "文本模板", ParameterKind::TextTemplate, "{value}", 0, maxTemplateLength, 0, true, true, {}},
     }, [](ModuleCallbacks callbacks) -> std::unique_ptr<Module> {
-        return std::make_unique<TextDisplay>(std::move(callbacks));
+        return std::make_unique<FormattedText>(std::move(callbacks));
     }, &textInputs, false, false, true, false, &textOutputs};
+}
+
+ModuleDefinition textDisplayDefinition()
+{
+    ModuleDefinition definition{
+        textDisplayType, "文本显示", "显示 UTF-8 文本流或绑定的纯文本文件。",
+        {{textInputPort, "输入", DataType::Bytes, true}}, {}, {},
+        [](ModuleCallbacks callbacks) -> std::unique_ptr<Module> {
+            return std::make_unique<TextDisplay>(std::move(callbacks));
+        },
+    };
+    definition.displaysPlainText = true;
+    return definition;
 }

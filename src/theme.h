@@ -32,7 +32,7 @@ struct ThemeColors {
 
 enum class WorkspaceIcon {
     New, Open, Save, Fit, Float, Close,
-    Serial, Camera, Image, Waveform, Recorder, Spectrum, Filter, Text, Control, Color, Play, Pause, Stop,
+    Serial, Camera, Image, Waveform, Recorder, Spectrum, Filter, Text, Control, Color, Play, Pause, Stop, File,
 };
 
 const ThemeColors &themeColors(bool dark);

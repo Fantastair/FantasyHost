@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(FantasyHost VERSION 0.1.0 LANGUAGES CXX)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets SerialPort)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets SerialPort Concurrent)
 qt_standard_project_setup()
 option(FANTASYHOST_OPENGL "Build the optional OpenGL canvas viewport" ON)
 if(FANTASYHOST_OPENGL)
@@ -17,6 +17,7 @@ qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE
     src/openmv.cpp src/openmv.h
     src/openmvsettings.cpp
     src/imageviewer.cpp src/imageviewer.h
+    src/filemodule.cpp src/filemodule.h
     src/filter.cpp src/filter.h
     src/textdisplay.cpp src/textdisplay.h
     src/runner.cpp src/runner.h
@@ -29,10 +30,10 @@ qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE
 )
 target_compile_features(FantasyHost PRIVATE cxx_std_17)
 target_compile_definitions(FantasyHost PRIVATE QT_NO_KEYWORDS)
-target_link_libraries(FantasyHost PRIVATE Qt6::Widgets Qt6::SerialPort)
+target_link_libraries(FantasyHost PRIVATE Qt6::Widgets Qt6::SerialPort Qt6::Concurrent)
 if(WIN32)
     target_sources(FantasyHost PRIVATE src/windowstitlebar.cpp src/windowstitlebar.h)
-    target_link_libraries(FantasyHost PRIVATE comctl32 dwmapi ole32 runtimeobject shell32 uuid)
+    target_link_libraries(FantasyHost PRIVATE comctl32 dwmapi gdi32 ole32 runtimeobject shell32 uuid)
     enable_language(RC)
     set(FANTASYHOST_MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/src/fantasyhost.manifest")
     if(MSVC)

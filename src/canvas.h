@@ -12,14 +12,20 @@
 
 class NodeItem;
 class EdgeItem;
+class QThread;
 
 class Canvas : public QGraphicsView {
     Q_OBJECT
 
 public:
     explicit Canvas(Graph &graph, QWidget *parent = nullptr);
+    ~Canvas() override;
     void rebuild();
     void addModule(const QString &type);
+    void addInsertedNodes(const QList<QUuid> &nodeIds);
+    void copySelection();
+    void pasteClipboard(QPointF position);
+    QRectF contentBounds() const;
     void fitGraph();
     void removeSelection();
     QUuid selectedNode() const;
@@ -44,6 +50,8 @@ public:
     void setRecordingFollowing(const QUuid &id, bool following);
     void fitRecording(const QUuid &id);
     void clearRecording(const QUuid &id);
+    void loadRecordingCsv(const QUuid &id, const QString &path, bool fromFilePort = false);
+    void setRecordingFileSource(const QUuid &id, const QString &path);
     WaveformCsvSnapshot recordingCsv(const QUuid &id) const;
     WaveformPacket recordingViewport(const QUuid &id) const;
     bool exportRecordingImage(const QUuid &id, const QString &path, QString &error) const;
@@ -62,11 +70,14 @@ Q_SIGNALS:
     void recordingUpdated(const QUuid &id, qint64 samples);
     void recordingFollowChanged(const QUuid &id, bool following);
     void recordingViewportChanged(const QUuid &id);
+    void recordingCsvLoaded(const QUuid &id, const QString &path, bool success, const QString &error, bool fromFilePort);
     void controlActivated(const QUuid &id, ControlAction action);
     void colorPicked(const QUuid &id, const QColor &color);
     void colorFormatPicked(const QUuid &id, const QString &format);
     void screenColorRequested(const QUuid &id);
     void textEditRequested(const QUuid &id);
+    void fileBrowseRequested(const QUuid &id);
+    void fileBindingRequested(const QUuid &id, const QString &path);
 #ifdef FANTASYHOST_OPENGL
     void openGLViewportChanged(bool enabled);
 #endif
@@ -80,6 +91,10 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dragLeaveEvent(QDragLeaveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
@@ -95,8 +110,16 @@ private:
         WaveformHit hit;
         QPointF previous;
     };
+    struct FileDrop {
+        QString path;
+        QPoint cursor;
+        QUuid target;
+        bool blocked = false;
+    };
 
-    void addModuleAt(const QString &type, QPointF position);
+    void addModuleAt(const QString &type, QPointF position, const QString &filePath = {});
+    void updateFileDrop(const QPoint &position);
+    void clearFileDrop();
     void addNodeItem(const Node &node);
     void addEdgeItem(const Connection &edge);
     void removeEdgeItem(const QUuid &id);
@@ -109,6 +132,7 @@ private:
     void resizeCard(const QPoint &position);
     void scheduleRepaint(const QUuid &id);
     void scheduleRecordingViewport(const QUuid &id);
+    void cancelRecordingCsv(const QUuid &id);
     void updateWaveformHover(const QPoint &position);
     void clearWaveformHover();
     void flushSamples();
@@ -126,8 +150,17 @@ private:
     std::optional<bool> pendingOpenGLValidation;
 #endif
     QSet<QUuid> changedViewports;
+    struct CsvLoadSession {
+        quint64 number = 0;
+        QThread *thread = nullptr;
+        bool fromFilePort = false;
+    };
+    QHash<QUuid, CsvLoadSession> csvLoadSessions;
+    quint64 nextCsvLoadSession = 0;
+    QList<QThread *> csvLoadThreads;
     QUuid hoveredWaveform;
     std::optional<WaveformDrag> waveformDrag;
+    std::optional<FileDrop> fileDrop;
     std::optional<PortHit> wireStart;
     QGraphicsPathItem *draftWire = nullptr;
     QUuid resizingNode;

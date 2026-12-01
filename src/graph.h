@@ -33,6 +33,7 @@ public:
     static constexpr double nodePositionLimit = canvasLimit - 300;
     static constexpr double minScopeWidth = 268;
     static constexpr double minScopeHeight = 226;
+    static constexpr double minTextPreviewHeight = 56;
     static constexpr double maxScopeSize = 4096;
 
     const QMap<QUuid, Node> &nodes() const { return nodes_; }
@@ -47,12 +48,19 @@ public:
     void removeConnection(const QUuid &id);
 
     QString connectionError(const Endpoint &from, const Endpoint &to, bool replaceInput) const;
-    QUuid connect(const Endpoint &from, const Endpoint &to, QUuid *replaced, QString &error);
+    QUuid connect(const Endpoint &from, const Endpoint &to, QList<QUuid> *replaced, QString &error);
+    bool usesFileSource(const Endpoint &output) const;
 
     bool save(const QString &path, QString &error) const;
     static bool load(const QString &path, Graph &graph, QString &error);
+    static bool fromJson(const QByteArray &data, Graph &graph, QString &error);
+
+    QByteArray selectionJson(const QList<QUuid> &ids) const;
+    bool paste(const QByteArray &data, QPointF topLeft, QList<QUuid> *added, QString &error);
+    bool insertGraph(const Graph &source, QPointF topLeft, QList<QUuid> *added, QString &error);
 
 private:
+    bool conflictsWithInput(const Connection &existing, const Endpoint &from, const Endpoint &to) const;
     QMap<QUuid, Node> nodes_;
     QMap<QUuid, Connection> connections_;
 };

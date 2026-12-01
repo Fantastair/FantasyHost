@@ -63,9 +63,13 @@ private:
     void refreshInspector();
     void refreshOpenMvRows(const Node &node);
     void createSerialControls(QWidget *pane, const Node &node);
+    void createFileControls(QWidget *pane, const Node &node);
+    void chooseFileBinding(const QUuid &id);
     void createScopeControls(QWidget *pane, const QUuid &id);
     void createRecorderControls(QWidget *pane, const QUuid &id);
-    void exportRecording(const QUuid &id, bool image);
+    bool hasRecordingFileDestination(const QUuid &id) const;
+    void exportRecordingImage(const QUuid &id);
+    void saveRecordingCsv(const QUuid &id, bool saveAs);
     QWidget *createTextTemplateEditor(QWidget *parent, const Node &node, const ParameterDefinition &parameter);
     void refreshSerialPreview();
     void commitInspectorEdits();
@@ -74,6 +78,8 @@ private:
     void showFailure(const QUuid &id, const QString &message);
     void setProject(Graph next, const QString &path = {});
     void chooseProject();
+    void importProject();
+    void restoreLastProject();
     bool saveProject(bool saveAs = false);
     bool confirmReplace();
     void markModified();
@@ -104,6 +110,7 @@ private:
     QMap<QString, QFormLayout *> openMvForms;
     QMap<QString, bool> openMvExpanded;
     QSet<QString> activeCsvDestinations;
+    QHash<QUuid, QString> recordingFileDestinations;
     QTimer serialPreviewTimer;
     QUuid inspectedNode;
     QString projectPath;

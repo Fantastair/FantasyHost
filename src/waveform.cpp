@@ -8,6 +8,7 @@
 #include <QPainterPath>
 #include <QSaveFile>
 #include <QThread>
+#include <QUuid>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -16,6 +17,23 @@
 
 namespace {
 constexpr double panPerStep = 0.12;
+
+QString temporarySamplePath()
+{
+    return QDir::temp().filePath(QString("FantasyHost-waveform-%1.bin")
+        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+}
+
+bool interrupted()
+{
+    return QThread::currentThread()->isInterruptionRequested();
+}
+}
+
+WaveformStorage::~WaveformStorage()
+{
+    if (!path.isEmpty())
+        QFile::remove(path);
 }
 
 bool WaveformRecording::append(int channel, const QList<double> &values, int sampleRate, QString &error)
@@ -23,42 +41,44 @@ bool WaveformRecording::append(int channel, const QList<double> &values, int sam
     if (channel < 0 || channel >= int(tracks.size()) || sampleRate <= 0 || values.isEmpty())
         return true;
     Series &series = tracks[channel];
-    QList<Sample> points;
+    QList<WaveformSamplePoint> points;
     points.reserve(values.size());
     const double step = 1.0 / sampleRate;
     for (double value : values) {
         if (std::isfinite(value))
             points.append({series.nextTime + points.size() * step, value});
     }
+    return writePoints(channel, points, step, error);
+}
+
+bool WaveformRecording::writePoints(int channel, const QList<WaveformSamplePoint> &points, double step, QString &error)
+{
     if (points.isEmpty())
         return true;
-    if (!series.file) {
-        auto file = std::shared_ptr<QTemporaryFile>(new QTemporaryFile(QDir::temp().filePath("FantasyHost-waveform-XXXXXX")),
-            [](QTemporaryFile *storage) {
-                if (storage->thread() == QThread::currentThread())
-                    delete storage;
-                else
-                    storage->deleteLater();
-            });
-        if (!file->open()) {
-            error = file->errorString();
+    Series &series = tracks[channel];
+    if (!series.storage)
+        series.storage = std::make_shared<WaveformStorage>(temporarySamplePath());
+    if (!series.writer) {
+        auto writer = std::make_unique<QFile>(series.storage->path);
+        if (!writer->open(QIODevice::ReadWrite)) {
+            error = writer->errorString();
             return false;
         }
-        series.file = std::move(file);
+        series.writer = std::move(writer);
     }
-    const qint64 offset = series.samples * sizeof(Sample);
-    const qint64 size = points.size() * sizeof(Sample);
-    if (!series.file->seek(offset) || series.file->write(reinterpret_cast<const char *>(points.constData()), size) != size
-        || !series.file->flush()) {
-        error = series.file->errorString();
+    const qint64 offset = series.samples * sizeof(WaveformSamplePoint);
+    const qint64 size = points.size() * sizeof(WaveformSamplePoint);
+    if (!series.writer->seek(offset)
+        || series.writer->write(reinterpret_cast<const char *>(points.constData()), size) != size
+        || !series.writer->flush()) {
+        error = series.writer->errorString();
         return false;
     }
 
-    for (const Sample &sample : points) {
-        if (series.blocks.isEmpty() || series.blocks.last().count == blockSize) {
-            series.blocks.append({qint64(series.samples * sizeof(Sample)), 0, sample.time, sample.time, sample, sample});
-        }
-        Block &block = series.blocks.last();
+    for (const WaveformSamplePoint &sample : points) {
+        if (series.blocks.isEmpty() || series.blocks.last().count == waveformBlockSize)
+            series.blocks.append({qint64(series.samples * sizeof(WaveformSamplePoint)), 0, sample.time, sample.time, sample, sample});
+        WaveformBlock &block = series.blocks.last();
         ++block.count;
         block.lastTime = sample.time;
         if (sample.value < block.minimum.value) block.minimum = sample;
@@ -71,7 +91,7 @@ bool WaveformRecording::append(int channel, const QList<double> &values, int sam
         }
         ++series.samples;
     }
-    series.nextTime += points.size() * step;
+    series.nextTime = points.last().time + step;
     return true;
 }
 
@@ -83,11 +103,13 @@ void WaveformRecording::clear()
 
 WaveformView WaveformRecording::bounds() const
 {
+    double start = std::numeric_limits<double>::infinity();
     double time = 0;
     double minimum = std::numeric_limits<double>::infinity();
     double maximum = -minimum;
     for (const Series &series : tracks) {
         if (series.samples) {
+            start = std::min(start, series.blocks.first().firstTime);
             time = std::max(time, series.samples > 1 ? series.blocks.last().lastTime : series.nextTime);
             minimum = std::min(minimum, series.minimum);
             maximum = std::max(maximum, series.maximum);
@@ -95,9 +117,11 @@ WaveformView WaveformRecording::bounds() const
     }
     if (!std::isfinite(minimum))
         return {};
+    if (!(time > start))
+        time = start + std::max(1e-9, std::abs(start) * 1e-6);
     const double pad = minimum == maximum ? std::max(1e-9, std::abs(minimum) * 0.05)
                                          : std::max((maximum - minimum) * 0.04, 1e-12);
-    return {{0, time}, {minimum - pad, maximum + pad}};
+    return {{start, time}, {minimum - pad, maximum + pad}};
 }
 
 double WaveformRecording::latestTime() const
@@ -127,31 +151,40 @@ int WaveformRecording::channelCount() const
     return 0;
 }
 
-QByteArray WaveformRecording::readBlock(const Series &series, const Block &block) const
+QByteArray WaveformRecording::readBlock(const Series &series, const WaveformBlock &block) const
 {
-    if (!series.file->seek(block.offset))
+    if (!series.storage)
         return {};
-    return series.file->read(block.count * sizeof(Sample));
+    if (!series.reader) {
+        auto reader = std::make_unique<QFile>(series.storage->path);
+        if (!reader->open(QIODevice::ReadOnly))
+            return {};
+        series.reader = std::move(reader);
+    }
+    if (!series.reader->seek(block.offset))
+        return {};
+    return series.reader->read(block.count * sizeof(WaveformSamplePoint));
 }
 
 qint64 WaveformRecording::sampleBoundary(const Series &series, double time, bool afterEqual) const
 {
     const auto precedes = [time, afterEqual](double point) { return point < time || (afterEqual && point == time); };
     const auto block = std::partition_point(series.blocks.cbegin(), series.blocks.cend(),
-                                            [&](const Block &candidate) { return precedes(candidate.lastTime); });
+                                            [&](const WaveformBlock &candidate) { return precedes(candidate.lastTime); });
     if (block == series.blocks.cend())
         return series.samples;
     if (!precedes(block->firstTime))
-        return block->offset / sizeof(Sample);
+        return block->offset / sizeof(WaveformSamplePoint);
 
     const QByteArray bytes = readBlock(series, *block);
-    for (qsizetype offset = 0; offset + qsizetype(sizeof(Sample)) <= bytes.size(); offset += sizeof(Sample)) {
-        Sample sample;
-        std::memcpy(&sample, bytes.constData() + offset, sizeof(Sample));
+    for (qsizetype offset = 0; offset + qsizetype(sizeof(WaveformSamplePoint)) <= bytes.size();
+         offset += sizeof(WaveformSamplePoint)) {
+        WaveformSamplePoint sample;
+        std::memcpy(&sample, bytes.constData() + offset, sizeof(WaveformSamplePoint));
         if (!precedes(sample.time))
-            return (block->offset + offset) / sizeof(Sample);
+            return (block->offset + offset) / sizeof(WaveformSamplePoint);
     }
-    return block->offset / sizeof(Sample) + block->count;
+    return block->offset / sizeof(WaveformSamplePoint) + block->count;
 }
 
 std::shared_ptr<const WaveformViewport> WaveformRecording::viewport(WaveformView view, int channels) const
@@ -166,7 +199,7 @@ std::shared_ptr<const WaveformViewport> WaveformRecording::viewport(WaveformView
         const qint64 first = sampleBoundary(series, view.time.low, false);
         const qint64 end = sampleBoundary(series, view.time.high, true);
         if (end > first)
-            result->tracks[channel] = {series.file, series.file->fileName(), first, end - first, {}};
+            result->tracks[channel] = {series.storage, series.storage->path, first, end - first, {}};
     }
     return result;
 }
@@ -216,24 +249,24 @@ bool WaveformViewport::sameSamples(const WaveformViewport &other, int channel) c
 
 QList<QPointF> WaveformViewport::readChannel(int channel, qint64 offset, qsizetype count) const
 {
-    using Sample = WaveformRecording::Sample;
     if (offset < 0 || count <= 0 || offset >= sampleCount(channel))
         return {};
     const Channel &series = tracks[channel];
-    const qint64 length = std::min<qint64>({count, series.count - offset, std::numeric_limits<qsizetype>::max() / sizeof(Sample)});
+    const qint64 length = std::min<qint64>({count, series.count - offset,
+                                            std::numeric_limits<qsizetype>::max() / sizeof(WaveformSamplePoint)});
     if (series.reader)
         return (*series.reader)(offset, length);
     QFile file(series.path);
-    if (!file.open(QIODevice::ReadOnly) || !file.seek((series.first + offset) * sizeof(Sample)))
+    if (!file.open(QIODevice::ReadOnly) || !file.seek((series.first + offset) * sizeof(WaveformSamplePoint)))
         return {};
-    const QByteArray bytes = file.read(length * sizeof(Sample));
-    if (bytes.size() != length * qint64(sizeof(Sample)))
+    const QByteArray bytes = file.read(length * sizeof(WaveformSamplePoint));
+    if (bytes.size() != length * qint64(sizeof(WaveformSamplePoint)))
         return {};
     QList<QPointF> samples;
     samples.reserve(length);
-    for (qsizetype position = 0; position < bytes.size(); position += sizeof(Sample)) {
-        Sample sample;
-        std::memcpy(&sample, bytes.constData() + position, sizeof(Sample));
+    for (qsizetype position = 0; position < bytes.size(); position += sizeof(WaveformSamplePoint)) {
+        WaveformSamplePoint sample;
+        std::memcpy(&sample, bytes.constData() + position, sizeof(WaveformSamplePoint));
         samples.append({sample.time, sample.value});
     }
     return samples;
@@ -250,7 +283,7 @@ QList<QPointF> WaveformRecording::trace(int channel, WaveformRange time, int col
 
     constexpr int noColumn = -2;
     int column = noColumn;
-    Sample minimum{}, maximum{};
+    WaveformSamplePoint minimum{}, maximum{};
     const auto flush = [&] {
         if (minimum.time < maximum.time) {
             result.append({minimum.time, minimum.value});
@@ -261,7 +294,7 @@ QList<QPointF> WaveformRecording::trace(int channel, WaveformRange time, int col
                 result.append({minimum.time, minimum.value});
         }
     };
-    const auto put = [&](const Sample &sample) {
+    const auto put = [&](const WaveformSamplePoint &sample) {
         const int pixel = int(std::clamp((sample.time - time.low) / time.span() * columns, -1.0, double(columns)));
         if (pixel != column) {
             if (column != noColumn)
@@ -273,8 +306,8 @@ QList<QPointF> WaveformRecording::trace(int channel, WaveformRange time, int col
             if (sample.value > maximum.value) maximum = sample;
         }
     };
-    std::optional<Sample> before;
-    const auto addVisible = [&](const Sample &sample) {
+    std::optional<WaveformSamplePoint> before;
+    const auto addVisible = [&](const WaveformSamplePoint &sample) {
         if (before) {
             put(*before);
             before.reset();
@@ -283,9 +316,9 @@ QList<QPointF> WaveformRecording::trace(int channel, WaveformRange time, int col
     };
 
     const auto first = std::lower_bound(series.blocks.cbegin(), series.blocks.cend(), time.low,
-                                        [](const Block &block, double start) { return block.lastTime < start; });
+                                        [](const WaveformBlock &block, double start) { return block.lastTime < start; });
     for (auto it = first == series.blocks.cbegin() ? first : std::prev(first); it != series.blocks.cend(); ++it) {
-        const Block &block = *it;
+        const WaveformBlock &block = *it;
         if (block.firstTime >= time.low && block.lastTime <= time.high
             && (block.lastTime - block.firstTime) / time.span() * columns < 1 && block.count > 2) {
             const bool ordered = block.minimum.time <= block.maximum.time;
@@ -294,9 +327,10 @@ QList<QPointF> WaveformRecording::trace(int channel, WaveformRange time, int col
             continue;
         }
         const QByteArray bytes = readBlock(series, block);
-        for (qsizetype offset = 0; offset + qsizetype(sizeof(Sample)) <= bytes.size(); offset += sizeof(Sample)) {
-            Sample sample;
-            std::memcpy(&sample, bytes.constData() + offset, sizeof(Sample));
+        for (qsizetype offset = 0; offset + qsizetype(sizeof(WaveformSamplePoint)) <= bytes.size();
+             offset += sizeof(WaveformSamplePoint)) {
+            WaveformSamplePoint sample;
+            std::memcpy(&sample, bytes.constData() + offset, sizeof(WaveformSamplePoint));
             if (sample.time < time.low) {
                 before = sample;
                 continue;
@@ -319,14 +353,13 @@ WaveformCsvSnapshot WaveformRecording::csvSnapshot() const
     for (int channel = 0; channel < int(tracks.size()); ++channel) {
         const Series &series = tracks[channel];
         if (series.samples)
-            result.channels[channel] = {series.file, series.file->fileName(), series.samples};
+            result.channels[channel] = {series.storage, series.storage->path, series.samples};
     }
     return result;
 }
 
 bool WaveformCsvSnapshot::save(const QString &path, QString &error) const
 {
-    using Sample = WaveformRecording::Sample;
     QSaveFile file(path);
     const QByteArray header("time_s,channel,value\n");
     if (!file.open(QIODevice::WriteOnly) || file.write(header) != header.size()) {
@@ -349,7 +382,7 @@ bool WaveformCsvSnapshot::save(const QString &path, QString &error) const
                 return false;
             }
             const qint64 count = std::min<qint64>(remaining, 4096);
-            const auto byteCount = count * qint64(sizeof(Sample));
+            const auto byteCount = count * qint64(sizeof(WaveformSamplePoint));
             const QByteArray bytes = source.read(byteCount);
             if (bytes.size() != byteCount) {
                 error = "无法读取暂存的波形数据。";
@@ -357,9 +390,9 @@ bool WaveformCsvSnapshot::save(const QString &path, QString &error) const
             }
             QByteArray rows;
             rows.reserve(count * 45);
-            for (qsizetype offset = 0; offset < bytes.size(); offset += sizeof(Sample)) {
-                Sample sample;
-                std::memcpy(&sample, bytes.constData() + offset, sizeof(Sample));
+            for (qsizetype offset = 0; offset < bytes.size(); offset += sizeof(WaveformSamplePoint)) {
+                WaveformSamplePoint sample;
+                std::memcpy(&sample, bytes.constData() + offset, sizeof(WaveformSamplePoint));
                 rows += QByteArray::number(sample.time, 'g', 17) + label + QByteArray::number(sample.value, 'g', 17) + '\n';
             }
             if (file.write(rows) != rows.size()) {
@@ -374,6 +407,223 @@ bool WaveformCsvSnapshot::save(const QString &path, QString &error) const
         return false;
     }
     return true;
+}
+
+WaveformCsvImport::~WaveformCsvImport()
+{
+    for (auto &writer : writers) {
+        if (writer) {
+            writer->flush();
+            writer->close();
+            writer.reset();
+        }
+    }
+    for (int channel = 0; channel < maxScopeChannels; ++channel) {
+        if (!adopted[channel] && !tracks[channel].path.isEmpty())
+            QFile::remove(tracks[channel].path);
+    }
+}
+
+qint64 WaveformCsvImport::sampleCount() const
+{
+    qint64 total = 0;
+    for (const Channel &track : tracks)
+        total += track.samples;
+    return total;
+}
+
+int WaveformCsvImport::channelCount() const
+{
+    for (int channel = int(tracks.size()); channel > 0; --channel) {
+        if (tracks[channel - 1].samples)
+            return channel;
+    }
+    return 0;
+}
+
+bool WaveformCsvImport::append(int channel, const QList<WaveformSamplePoint> &points, QString &error)
+{
+    if (channel < 0 || channel >= int(tracks.size()) || points.isEmpty())
+        return true;
+    Channel &track = tracks[channel];
+    if (!writers[channel]) {
+        track.path = temporarySamplePath();
+        auto writer = std::make_unique<QFile>(track.path);
+        if (!writer->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            error = writer->errorString();
+            return false;
+        }
+        writers[channel] = std::move(writer);
+    }
+    const QByteArray bytes(reinterpret_cast<const char *>(points.constData()),
+                           points.size() * qsizetype(sizeof(WaveformSamplePoint)));
+    if (writers[channel]->write(bytes) != bytes.size()) {
+        error = writers[channel]->errorString();
+        return false;
+    }
+    for (const WaveformSamplePoint &sample : points) {
+        if (track.blocks.isEmpty() || track.blocks.last().count == waveformBlockSize)
+            track.blocks.append({qint64(track.samples * sizeof(WaveformSamplePoint)), 0, sample.time, sample.time, sample, sample});
+        WaveformBlock &block = track.blocks.last();
+        ++block.count;
+        block.lastTime = sample.time;
+        if (sample.value < block.minimum.value) block.minimum = sample;
+        if (sample.value > block.maximum.value) block.maximum = sample;
+        if (!track.samples)
+            track.minimum = track.maximum = sample.value;
+        else {
+            track.minimum = std::min(track.minimum, sample.value);
+            track.maximum = std::max(track.maximum, sample.value);
+        }
+        ++track.samples;
+    }
+    return true;
+}
+
+bool WaveformCsvImport::load(const QString &path, int sampleRate, QString &error)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        error = file.errorString();
+        return false;
+    }
+    const double step = 1.0 / std::max(1, sampleRate);
+    std::array<QList<WaveformSamplePoint>, maxScopeChannels> pending;
+    std::array<double, maxScopeChannels> lastTime;
+    lastTime.fill(-std::numeric_limits<double>::infinity());
+    bool firstLine = true;
+    qint64 invalidRows = 0;
+
+    const auto flush = [this, &pending, &error]() -> bool {
+        for (int channel = 0; channel < maxScopeChannels; ++channel) {
+            if (pending[channel].isEmpty())
+                continue;
+            if (!append(channel, pending[channel], error))
+                return false;
+            pending[channel].clear();
+        }
+        return true;
+    };
+    const auto readLine = [&](QByteArray line) -> bool {
+        if (line.startsWith("\xEF\xBB\xBF"))
+            line.remove(0, 3);
+        line = line.trimmed();
+        if (line.isEmpty())
+            return true;
+        const QList<QByteArray> fields = line.split(',');
+        if (fields.size() < 3) {
+            ++invalidRows;
+            return true;
+        }
+        bool timeOk = false;
+        const double time = fields.at(0).trimmed().toDouble(&timeOk);
+        if (firstLine) {
+            firstLine = false;
+            if (!timeOk)
+                return true;  // time_s,channel,value header
+        }
+        bool valueOk = false;
+        const double value = fields.at(2).trimmed().toDouble(&valueOk);
+        const QByteArray label = fields.at(1).trimmed();
+        int channel = -1;
+        for (const char character : label) {
+            if (character < '0' || character > '9')
+                continue;
+            channel = (channel < 0 ? 0 : channel * 10) + (character - '0');
+            if (channel > maxScopeChannels)
+                break;
+        }
+        if (!timeOk || !valueOk || !std::isfinite(time) || !std::isfinite(value)
+            || channel < 1 || channel > maxScopeChannels || time < lastTime[channel - 1]) {
+            ++invalidRows;
+            return true;
+        }
+        lastTime[channel - 1] = time;
+        QList<WaveformSamplePoint> &points = pending[channel - 1];
+        points.append({time, value});
+        if (points.size() >= 4096 && !flush())
+            return false;
+        return true;
+    };
+
+    constexpr qsizetype chunkSize = 1024 * 1024;
+    QByteArray tail;
+    while (true) {
+        if (interrupted()) {
+            error = "读取 CSV 已取消。";
+            return false;
+        }
+        const QByteArray chunk = file.read(chunkSize);
+        if (chunk.isEmpty()) {
+            if (file.error() != QFile::NoError) {
+                error = file.errorString();
+                return false;
+            }
+            break;
+        }
+        tail += chunk;
+        qsizetype start = 0;
+        while (true) {
+            const qsizetype newline = tail.indexOf('\n', start);
+            if (newline < 0)
+                break;
+            if (!readLine(tail.mid(start, newline - start)))
+                return false;
+            start = newline + 1;
+        }
+        if (start > 0)
+            tail.remove(0, start);
+        if (tail.size() > 4 * 1024 * 1024) {
+            tail.clear();
+            ++invalidRows;
+        }
+    }
+    if (!tail.isEmpty() && !readLine(tail))
+        return false;
+    if (!flush())
+        return false;
+    for (auto &writer : writers) {
+        if (!writer)
+            continue;
+        if (!writer->flush()) {
+            error = writer->errorString();
+            return false;
+        }
+        writer->close();
+        writer.reset();
+    }
+    if (sampleCount() == 0) {
+        error = invalidRows > 0
+            ? QString("CSV 中没有可用的波形样本（已跳过 %1 行）。").arg(invalidRows)
+            : QString("CSV 中没有可用的波形样本。");
+        return false;
+    }
+    for (int channel = 0; channel < maxScopeChannels; ++channel) {
+        if (tracks[channel].samples)
+            tracks[channel].nextTime = lastTime[channel] + step;
+    }
+    return true;
+}
+
+std::unique_ptr<WaveformRecording> WaveformRecording::fromCsv(std::shared_ptr<WaveformCsvImport> data)
+{
+    if (!data || data->sampleCount() == 0)
+        return {};
+    auto recording = std::make_unique<WaveformRecording>();
+    for (int channel = 0; channel < maxScopeChannels; ++channel) {
+        WaveformCsvImport::Channel &source = data->tracks[channel];
+        if (!source.samples)
+            continue;
+        Series &series = recording->tracks[channel];
+        series.storage = std::make_shared<WaveformStorage>(source.path);
+        series.blocks = source.blocks;
+        series.samples = source.samples;
+        series.nextTime = source.nextTime;
+        series.minimum = source.minimum;
+        series.maximum = source.maximum;
+        data->adopted[channel] = true;
+    }
+    return recording;
 }
 
 void adjustWaveformView(WaveformView &view, const WaveformView &bounds, WaveformGesture gesture, double steps, QPointF anchor)

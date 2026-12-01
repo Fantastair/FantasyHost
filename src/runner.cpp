@@ -1,4 +1,5 @@
 #include "runner.h"
+#include "filemodule.h"
 #include "spectrum.h"
 #include "waveform.h"
 
@@ -34,12 +35,17 @@ void GraphRunner::sync(const Graph &graph)
     };
     // Install routes before resetting inputs, since a reset can propagate through a filter.
     for (const Connection &edge : connections) {
-        if (!graph.connections().contains(edge.id))
+        if (!graph.connections().contains(edge.id) && !fileWriters.contains(edge.to.node))
             addEndpoint(inputsToReset, edge.to);
     }
     routes.clear();
+    QMap<QUuid, Connection> nextFileWriters;
     QSet<QUuid> waveformSources;
     for (const Connection &edge : graph.connections()) {
+        if (graph.node(edge.to.node)->type == fileModuleType && edge.to.port == fileWritePort) {
+            nextFileWriters.insert(edge.to.node, edge);
+            continue;
+        }
         if (!connections.contains(edge.id)) {
             addEndpoint(inputsToReset, edge.to);
             if (moduleDefinition(graph.node(edge.from.node)->type)->recordsWaveform)
@@ -50,6 +56,15 @@ void GraphRunner::sync(const Graph &graph)
         routes.insert(edge.from.node, edge);
     }
     connections = graph.connections();
+    const auto previousFileWriters = std::exchange(fileWriters, std::move(nextFileWriters));
+    for (const Connection &edge : previousFileWriters) {
+        if (!connections.contains(edge.id))
+            updateFileDestination(edge, false);
+    }
+    for (const Connection &edge : std::as_const(fileWriters)) {
+        if (previousFileWriters.value(edge.to.node).id != edge.id)
+            updateFileDestination(edge, true);
+    }
     for (auto target = inputsToReset.cbegin(); target != inputsToReset.cend(); ++target)
         resetInput({target.key(), target.value()});
     for (const Connection &edge : std::as_const(connectionsToReplay)) {
@@ -78,6 +93,8 @@ void GraphRunner::add(const Node &node)
         [this, id](const SpectrumFrame &frame) { Q_EMIT spectrumReceived(id, frame); },
         [this, id](const QImage &image) { Q_EMIT imageReceived(id, image); },
         [this, id](const QString &output) { resetOutputs(id, output); },
+        [this, id](const QString &path) { Q_EMIT recordingFileSourceChanged(id, path); },
+        [this, id](const QString &path) { Q_EMIT recordingFileDestinationChanged(id, path); },
     });
     setStatus(id, definition.manualOpen ? definition.closedStatus : QString("等待输入"));
     module->setParameters(node.parameters);
@@ -93,6 +110,7 @@ void GraphRunner::reset()
     modules.clear();
     connections.clear();
     routes.clear();
+    fileWriters.clear();
     pending.clear();
     statuses.clear();
 }
@@ -117,7 +135,7 @@ bool GraphRunner::open(const QUuid &id, QString &error)
     entry.session = ++nextSession;
     resetOutputs(id);
 
-    // A connected color is a level, so the device needs the latest value when it opens.
+    // Persistent input values are replayed when the device opens.
     for (const Connection &connection : std::as_const(connections)) {
         if (connection.to.node != id)
             continue;
@@ -125,7 +143,7 @@ bool GraphRunner::open(const QUuid &id, QString &error)
         if (source == modules.end() || !source->second.active || source->second.closing)
             continue;
         const auto packet = source->second.module->currentOutput(connection.from.port);
-        if (packet && std::holds_alternative<QColor>(*packet))
+        if (packet && (std::holds_alternative<QColor>(*packet) || std::holds_alternative<FileReference>(*packet)))
             pending.enqueue({connection.to, *packet});
     }
     deliverPending();
@@ -156,6 +174,20 @@ void GraphRunner::updateParameters(const Node &node)
     const auto found = modules.find(node.id);
     if (found != modules.end())
         found->second.module->setParameters(node.parameters);
+    const auto writer = fileWriters.constFind(node.id);
+    if (writer != fileWriters.cend())
+        updateFileDestination(writer.value(), true);
+}
+
+void GraphRunner::updateFileDestination(const Connection &edge, bool connected)
+{
+    const auto writer = modules.find(edge.from.node);
+    if (writer == modules.end())
+        return;
+    const auto file = modules.find(edge.to.node);
+    const auto reference = connected && file != modules.end()
+        ? file->second.module->fileReference() : std::nullopt;
+    writer->second.module->setFileDestination(edge.from.port, reference);
 }
 
 void GraphRunner::republishOutputs(const QUuid &id)

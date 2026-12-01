@@ -1,29 +1,46 @@
 #include "canvas.h"
 #include "colorpicker.h"
+#include "filemodule.h"
 #include "imageviewer.h"
 #include "scope.h"
 #include "spectrum.h"
 #include "waveform.h"
 
 #include <QApplication>
+#include <QClipboard>
 #include <QContextMenuEvent>
 #include <QCursor>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QFileInfo>
 #include <QGraphicsPathItem>
 #include <QGraphicsScene>
 #include <QGraphicsSceneMouseEvent>
+#include <QGuiApplication>
 #include <QHelpEvent>
 #include <QImage>
 #include <QKeyEvent>
 #include <QLinearGradient>
 #include <QMenu>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScrollBar>
 #include <QStyleOptionGraphicsItem>
 #include <QTextLayout>
+#include <QThread>
 #include <QToolTip>
+#include <QUrl>
 #include <QVarLengthArray>
 #include <QWheelEvent>
+#ifdef Q_OS_WIN
+#include <QFutureWatcher>
+#include <QScopeGuard>
+#include <QtConcurrentRun>
+#include <qt_windows.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#endif
 #ifdef FANTASYHOST_OPENGL
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
@@ -39,6 +56,7 @@ namespace {
 constexpr qreal portTop = 58;
 constexpr qreal portSpacing = 18;
 constexpr qreal chartTop = 47;
+constexpr qreal recorderChartTop = 73;
 constexpr qreal minimumZoom = 0.000015;
 constexpr qreal cardRadius = 10;
 constexpr qreal scopeFooter = 56;
@@ -47,6 +65,8 @@ constexpr qreal textPaddingY = 9;
 constexpr qreal textPortTop = 21;
 constexpr qreal textOutputGutter = 78;
 constexpr qreal maxTextWidth = 480;
+constexpr qreal textPreviewMaxHeight = 226;
+constexpr qreal textPreviewPaddingY = 12;
 constexpr double initialRecordingSpan = 1.0;
 constexpr qreal controlTop = 51;
 constexpr qreal controlButtonSize = 34;
@@ -56,6 +76,41 @@ constexpr QRectF hueStrip{15, 212, 210, 14};
 constexpr QRectF colorSwatch{15, 237, 26, 17};
 constexpr QRectF screenColorButton{15, 51, 30, 30};
 constexpr QRectF colorModelTabs{15, 265, 210, 24};
+constexpr QSizeF fileCardSize{254, 153};
+
+QString fileDisplayName(const QString &path)
+{
+    const QString name = QFileInfo(path).fileName();
+    return name.isEmpty() ? path : name;
+}
+
+QPointF boundedNodePosition(QPointF position)
+{
+    constexpr double limit = Graph::nodePositionLimit;
+    return {std::clamp(position.x(), -limit, limit), std::clamp(position.y(), -limit, limit)};
+}
+
+#ifdef Q_OS_WIN
+QImage shellThumbnail(const QString &path)
+{
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized))
+        return {};
+    const auto uninitialize = qScopeGuard([] { CoUninitialize(); });
+    const QString nativePath = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    IShellItemImageFactory *factory = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(reinterpret_cast<PCWSTR>(nativePath.utf16()), nullptr, IID_PPV_ARGS(&factory))))
+        return {};
+    const auto release = qScopeGuard([factory] { factory->Release(); });
+    HBITMAP bitmap = nullptr;
+    // Only show a cached thumbnail, without asking the Shell to open the bound file.
+    const auto flags = SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK;
+    if (FAILED(factory->GetImage({96, 96}, flags, &bitmap)))
+        return {};
+    const auto destroy = qScopeGuard([bitmap] { DeleteObject(bitmap); });
+    return QImage::fromHBITMAP(bitmap);
+}
+#endif
 
 enum class ColorControl { Plane, Hue, Screen, First, Second, Third };
 constexpr std::array componentControls{ColorControl::First, ColorControl::Second, ColorControl::Third};
@@ -92,6 +147,8 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
         return {210, controlTop + controlButtonSize + 13};
     if (definition.id == colorPickerType)
         return {240, 374};
+    if (definition.id == fileModuleType)
+        return fileCardSize;
     if (definition.resizable()) {
         if (customSize.isValid())
             return customSize;
@@ -99,6 +156,8 @@ QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameter
             return {436, 277};
         if (definition.displaysImage)
             return imageViewerDefaultSize;
+        if (definition.displaysPlainText)
+            return {320, Graph::minTextPreviewHeight};
         return definition.recordsWaveform ? QSizeF(488, 317) : QSizeF(352, 248);
     }
     if (definition.displaysText)
@@ -117,6 +176,8 @@ QColor portColor(DataType type, const ThemeColors &colors, const QString &id)
         return waveformChannelColor(channelPortIndex(id), colors);
     if (type == DataType::Any || type == DataType::Waveform)
         return colors.accent;
+    if (type == DataType::FileRead || type == DataType::FileWrite)
+        return colors.number;
     return type == DataType::Number ? colors.number : colors.bytes;
 }
 
@@ -143,14 +204,22 @@ public:
             recording = std::make_unique<WaveformRecording>();
         if (definition.id == colorPickerType)
             picker.emplace();
-        if (definition.displaysText) {
-            displayLayout.setFont(displayFont());
+        if (definition.displaysText || definition.displaysPlainText) {
+            QFont font = displayFont();
+            if (definition.displaysPlainText) {
+                font.setPixelSize(15);
+                font.setWeight(QFont::Normal);
+            }
+            displayLayout.setFont(font);
             displayLayout.setCacheEnabled(true);
             QTextOption options;
             options.setAlignment(Qt::AlignLeft | Qt::AlignAbsolute);
             options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+            if (definition.displaysPlainText)
+                options.setTabStopDistance(QFontMetricsF(font).horizontalAdvance(' ') * 4);
             displayLayout.setTextOption(options);
-            layoutDisplayText();
+            if (definition.displaysText)
+                layoutDisplayText();
         }
         applySettings(node);
         setFlags(ItemIsMovable | ItemIsSelectable | ItemSendsGeometryChanges);
@@ -158,7 +227,8 @@ public:
             setAcceptHoverEvents(true);
             setFlag(ItemIsFocusable);
         }
-        setToolTip(resizable() ? definition.description + " 拖动右下角可调整大小。" : definition.description);
+        if (definition.id != fileModuleType)
+            setToolTip(resizable() ? definition.description + " 拖动右下角可调整大小。" : definition.description);
         setPos(node.position);
     }
 
@@ -174,10 +244,11 @@ public:
     QSizeF fittedResize(QSizeF requested) const
     {
         const int lanes = recording ? recordingLanes() : 1;
-        const qreal minimumHeight = lanes > 1 ? chartTop + 18 + 28 + lanes * 68 : Graph::minScopeHeight;
+        const qreal minimumHeight = definition.displaysPlainText ? Graph::minTextPreviewHeight
+            : lanes > 1 ? recorderChartTop + 18 + 28 + lanes * 68 : Graph::minScopeHeight;
         const qreal minimumWidth = hasChannelOutputs() ? 332 : Graph::minScopeWidth;
         return {std::clamp(requested.width(), minimumWidth, Graph::maxScopeSize),
-                std::clamp(requested.height(), std::max(minimumHeight, Graph::minScopeHeight), Graph::maxScopeSize)};
+                std::clamp(requested.height(), minimumHeight, Graph::maxScopeSize)};
     }
 
     void setCardSize(QSizeF size)
@@ -194,6 +265,10 @@ public:
         setCardSize(size);
         if (recording)
             refreshRecordingFrame();
+        if (definition.displaysPlainText) {
+            textSizePinned = true;
+            layoutDisplayText();
+        }
     }
 
     QPainterPath shape() const override
@@ -225,10 +300,18 @@ public:
         for (qsizetype index = 0; index < list.size(); ++index) {
             if (list.at(index).id == id) {
                 qreal y = (definition.displaysText ? textPortTop : portTop) + portSpacing * index;
+                if (definition.displaysPlainText)
+                    y = textPortTop;
+                if (definition.displaysImage)
+                    y = dimensions.height() / 2;
                 if (output && isConsole())
                     y = 20;
-                if (output && recording)
-                    y = id == waveformViewportPort ? 20 : portTop + portSpacing * channelPortIndex(id);
+                if (output && recording) {
+                    if (id == waveformViewportPort)
+                        y = 20;
+                    else if (id != fileDestinationPort)
+                        y = portTop + portSpacing * (channelPortIndex(id) + 1);
+                }
                 return {output ? dimensions.width() : 0, y};
             }
         }
@@ -240,6 +323,7 @@ public:
         painter->setRenderHint(QPainter::Antialiasing);
         const QRectF frame = card();
         const qreal cardWidth = dimensions.width();
+        const bool minimalPreview = definition.displaysImage || definition.displaysPlainText;
         const qreal zoom = QStyleOptionGraphicsItem::levelOfDetailFromTransform(painter->worldTransform());
         if (zoom < 0.12) {
             painter->fillRect(frame, failed ? colors.error : isSelected() ? colors.accent : colors.muted);
@@ -258,7 +342,7 @@ public:
         }
 
         QFont font = painter->font();
-        if (!definition.displaysText) {
+        if (!definition.displaysText && !minimalPreview) {
             font.setPixelSize(15);
             font.setWeight(QFont::DemiBold);
             painter->setFont(font);
@@ -281,12 +365,14 @@ public:
                 const QPointF position = portPosition(output, port.id);
                 painter->setPen(QPen(colors.canvas, 2));
                 painter->setBrush(portColor(port.type, colors, port.id));
-                const qreal radius = definition.displaysText ? 4.5 : 5.5;
+                const qreal radius = definition.displaysText || minimalPreview ? 4.5 : 5.5;
                 painter->drawEllipse(position, radius, radius);
-                if (definition.displaysText && !output)
+                if (minimalPreview || (definition.displaysText && !output))
                     continue;
                 painter->setPen(colors.muted);
-                qreal labelWidth = resizable() && !definition.displaysImage && !output ? chartLeft() - 16 : cardWidth / 2 - 13;
+                const bool waveInput = (capture || recording || definition.displaysSpectrum) && !output
+                    && port.type != DataType::FileRead;
+                qreal labelWidth = waveInput ? chartLeft() - 16 : cardWidth / 2 - 13;
                 if (definition.displaysText)
                     labelWidth = textOutputGutter - 12;
                 else if (output && port.type == DataType::WaveformChannel)
@@ -305,17 +391,21 @@ public:
             paintSpectrum(*painter, recordingChart(), spectrum, colors);
         else if (definition.displaysImage)
             paintImage(*painter);
+        else if (definition.displaysPlainText)
+            paintPlainText(*painter);
         else if (isConsole())
             paintControlConsole(*painter);
         else if (picker)
             paintColorPicker(*painter);
+        else if (definition.id == fileModuleType)
+            paintFile(*painter);
         else if (!definition.displaysText) {
             painter->setPen(failed ? colors.error : colors.muted);
             const QString label = shownStatus.isEmpty() ? (definition.manualOpen ? definition.closedStatus : QString("等待输入")) : shownStatus;
             painter->drawText(QRectF(14, lowestPort(inputPorts.size(), outputPorts.size()) + 16, cardWidth - 28, 22),
                               Qt::AlignLeft | Qt::AlignVCenter, painter->fontMetrics().elidedText(label, Qt::ElideRight, cardWidth - 28));
         }
-        if (resizable()) {
+        if (resizable() && (!minimalPreview || isSelected())) {
             const QPointF corner = frame.bottomRight();
             painter->setPen(QPen(isSelected() ? colors.accent : colors.muted, 1.35, Qt::SolidLine, Qt::RoundCap));
             painter->drawLine(corner - QPointF(7, 15), corner - QPointF(15, 7));
@@ -342,6 +432,8 @@ public:
             if (stored != picker->selection.color())
                 picker->selection.setColor(stored);
         }
+        if (definition.id == fileModuleType)
+            applyFileBinding(node.parameters);
         const bool changed = nextPorts != inputPorts || nextOutputs != outputPorts;
         if (changed) {
             prepareGeometryChange();
@@ -352,6 +444,10 @@ public:
             fitDisplayText();
         else if (!recording)
             setCardSize(nextSize);
+        if (definition.displaysPlainText) {
+            textSizePinned = node.customSize.isValid();
+            layoutDisplayText();
+        }
         if (capture) {
             capture->configure(node.parameters);
             if (!paused)
@@ -399,6 +495,15 @@ public:
     void setStatus(const QString &status) { pendingStatus = status; }
     const QString &displayText() const { return pendingText; }
     void setDisplayText(const QString &text) { pendingText = text; }
+    bool scrollPlainText(const QPointF &position, qreal steps)
+    {
+        if (!definition.displaysPlainText || steps == 0 || !textPreview().contains(position) || textScrollLimit() == 0)
+            return false;
+        const qreal distance = QFontMetricsF(displayLayout.font()).lineSpacing() * 3 * steps;
+        textScroll = std::clamp(textScroll - distance, 0.0, textScrollLimit());
+        update();
+        return true;
+    }
     void setSpectrum(const SpectrumFrame &frame) { spectrum = frame; update(); }
     void setImage(const QImage &frame) { image = frame; update(); }
 
@@ -426,9 +531,12 @@ public:
     {
         shownStatus = pendingStatus;
         if (shownText != pendingText) {
+            if (definition.displaysPlainText && !pendingText.startsWith(shownText))
+                textScroll = 0;
             shownText = pendingText;
             layoutDisplayText();
-            fitDisplayText();
+            if (definition.displaysText)
+                fitDisplayText();
         }
         if (capture && !paused)
             shownScope = capture->frame();
@@ -539,10 +647,26 @@ public:
         applySettings(node);
     }
 
+    void replaceRecording(std::unique_ptr<WaveformRecording> loaded)
+    {
+        if (!recording || !loaded)
+            return;
+        recording = std::move(loaded);
+        failed = false;
+        recordingHover = {};
+        recordingLimits = recording->bounds();
+        recordingView = recordingLimits;
+        liveTimeSpan = std::max(initialRecordingSpan, recordingView.time.span());
+        followLatest = true;
+        refreshRecordingFrame();
+        update();
+    }
+
     WaveformCsvSnapshot recordingCsv() const { return recording ? recording->csvSnapshot() : WaveformCsvSnapshot(); }
+    bool hasRecordingViewport() const { return recording && (port(true, waveformViewportPort) || hasChannelOutputs()); }
     WaveformPacket recordingViewport() const
     {
-        return recording && !outputPorts.isEmpty() ? recording->viewport(recordingView, recordingChannels()) : WaveformPacket{};
+        return hasRecordingViewport() ? recording->viewport(recordingView, recordingChannels()) : WaveformPacket{};
     }
 
     bool exportRecordingImage(const QString &path, QString &error) const
@@ -940,29 +1064,118 @@ private:
 
     bool resizable() const { return definition.resizable(); }
 
+    void applyFileBinding(const QJsonObject &parameters)
+    {
+        const QString path = parameters.value(filePathParameter).toString();
+        if (path != boundFile) {
+            boundFile = path;
+            image = {};
+#ifdef Q_OS_WIN
+            if (!path.isEmpty()) {
+                if (!thumbnailWatcher) {
+                    thumbnailWatcher = std::make_unique<QFutureWatcher<QImage>>();
+                    QObject::connect(thumbnailWatcher.get(), &QFutureWatcher<QImage>::finished, thumbnailWatcher.get(), [this] {
+                        if (thumbnailWatcher->future().resultCount() > 0) {
+                            image = thumbnailWatcher->result();
+                            update();
+                        }
+                    });
+                }
+                thumbnailWatcher->setFuture(QtConcurrent::run(shellThumbnail, path));
+            } else if (thumbnailWatcher) {
+                thumbnailWatcher->setFuture(QFuture<QImage>{});
+            }
+#endif
+        }
+        setToolTip(path.isEmpty() ? "拖入文件或双击选择绑定路径。"
+                                  : QString("绑定路径\n%1\n双击更换").arg(QDir::toNativeSeparators(path)));
+    }
+
+    void paintFile(QPainter &painter) const
+    {
+        const bool bound = !boundFile.isEmpty();
+        const QRectF panel = card().adjusted(14, 76, -14, -12);
+        const QRectF preview(panel.left() + 7, panel.top() + 7, 52, 51);
+        painter.setBrush(colors.plot);
+        painter.setPen(QPen(colors.border, 1, bound ? Qt::SolidLine : Qt::DashLine));
+        painter.drawRoundedRect(panel, 6, 6);
+        if (image.isNull()) {
+            paintWorkspaceIcon(painter, WorkspaceIcon::File,
+                               QRectF(preview.center() - QPointF(13, 13), QSizeF(26, 26)),
+                               bound ? colors.text : colors.muted);
+        } else {
+            const QSizeF size = QSizeF(image.size()).scaled(preview.size(), Qt::KeepAspectRatio);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(QRectF(preview.center() - QPointF(size.width() / 2, size.height() / 2), size), image);
+        }
+
+        const qreal left = preview.right() + 8;
+        const qreal width = panel.right() - left - 8;
+        QFont font = painter.font();
+        font.setWeight(QFont::DemiBold);
+        painter.setFont(font);
+        painter.setPen(colors.text);
+        const QString name = bound ? fileDisplayName(boundFile) : QString("未绑定文件");
+        painter.drawText(QRectF(left, panel.top() + 12, width, 19), Qt::AlignVCenter,
+                         painter.fontMetrics().elidedText(name, Qt::ElideMiddle, width));
+        font.setWeight(QFont::Normal);
+        painter.setFont(font);
+        painter.setPen(colors.muted);
+        const QString details = bound ? "已绑定" : "拖入文件或双击选择";
+        painter.drawText(QRectF(left, panel.top() + 33, width, 19), Qt::AlignVCenter,
+                         painter.fontMetrics().elidedText(details, Qt::ElideRight, width));
+    }
+
     void paintImage(QPainter &painter) const
     {
-        const qreal top = lowestPort(inputPorts.size(), outputPorts.size()) + 14;
-        const QRectF preview = card().adjusted(14, top, -14, -32);
-        painter.fillRect(preview, colors.plot);
-        if (!image.isNull()) {
-            const QSizeF size = QSizeF(image.size()).scaled(preview.size(), Qt::KeepAspectRatio);
-            const QRectF target(preview.center() - QPointF(size.width() / 2, size.height() / 2), size);
-            painter.save();
-            painter.setRenderHint(QPainter::SmoothPixmapTransform);
-            painter.drawImage(target, image);
-            painter.restore();
+        const QRectF preview = card().adjusted(11, 11, -11, -11);
+        if (image.isNull()) {
+            paintPreviewStatus(painter, preview, "等待图像");
+            return;
         }
-        painter.setPen(failed ? colors.error : colors.muted);
-        const QRectF footer = card().adjusted(14, preview.bottom() + 3, -25, -5);
-        const QString status = shownStatus.isEmpty() ? QString("等待输入") : shownStatus;
-        painter.drawText(footer, Qt::AlignLeft | Qt::AlignVCenter,
-                         painter.fontMetrics().elidedText(status, Qt::ElideRight, footer.width()));
+        const QSizeF size = QSizeF(image.size()).scaled(preview.size(), Qt::KeepAspectRatio);
+        const QRectF target(preview.center() - QPointF(size.width() / 2, size.height() / 2), size);
+        painter.save();
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(target, image);
+        painter.restore();
+    }
+
+    void paintPreviewStatus(QPainter &painter, const QRectF &preview, const QString &waiting) const
+    {
+        const QString status = shownStatus.isEmpty() || shownStatus == "等待输入" ? waiting : shownStatus;
+        painter.setPen(colors.muted);
+        painter.drawText(preview, Qt::AlignCenter, painter.fontMetrics().elidedText(status, Qt::ElideRight, preview.width()));
+    }
+
+    QRectF textPreview() const { return card().adjusted(15, textPreviewPaddingY, -15, -textPreviewPaddingY); }
+    qreal textScrollLimit() const { return std::max(0.0, displayContent.height() - textPreview().height()); }
+
+    void paintPlainText(QPainter &painter) const
+    {
+        const QRectF preview = textPreview();
+        if (shownText.isEmpty()) {
+            paintPreviewStatus(painter, preview, "等待文本");
+            return;
+        }
+        painter.setPen(colors.text);
+        painter.save();
+        painter.setClipRect(preview);
+        displayLayout.draw(&painter, preview.topLeft() - QPointF(0, textScroll), {}, preview);
+        painter.restore();
+        if (const qreal limit = textScrollLimit(); limit > 0) {
+            const qreal extent = std::max(12.0, preview.height() * preview.height() / displayContent.height());
+            const qreal top = preview.top() + (preview.height() - extent) * textScroll / limit;
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(colors.border);
+            painter.drawRoundedRect(QRectF(preview.right() + 5, top, 3, extent), 1.5, 1.5);
+        }
     }
 
     qreal chartLeft() const
     {
-        return inputPorts.isEmpty() ? 13 : inputPorts.first().id == "ch1" && inputPorts.first().label != "CH1" ? 78 : 47;
+        const auto *firstChannel = port(false, "ch1");
+        return inputPorts.isEmpty() ? 13 : firstChannel && firstChannel->label != "CH1" ? 78 : 47;
     }
 
     bool hasChannelOutputs() const
@@ -970,7 +1183,10 @@ private:
         return recording && !outputPorts.isEmpty() && outputPorts.last().type == DataType::WaveformChannel;
     }
 
-    QRectF recordingChart() const { return card().adjusted(chartLeft(), chartTop, hasChannelOutputs() ? -49 : -13, -18); }
+    QRectF recordingChart() const
+    {
+        return card().adjusted(chartLeft(), recording ? recorderChartTop : chartTop, hasChannelOutputs() ? -49 : -13, -18);
+    }
 
     int recordingChannels() const { return std::max(configuredChannels, recording->channelCount()); }
     int recordingLanes() const { return recordingLayout == WaveformLayout::Separate ? recordingChannels() : 1; }
@@ -1023,18 +1239,30 @@ private:
         text.replace("\r\n", "\n");
         text.replace('\r', '\n');
         text.replace('\n', QChar::LineSeparator);
+        if (definition.displaysPlainText && text.endsWith(QChar::LineSeparator))
+            text += QChar(0x200B);
         displayLayout.setText(text);
         qreal width = 0;
         qreal height = 0;
+        const qreal lineWidth = definition.displaysPlainText ? std::max(1.0, textPreview().width()) : maxTextWidth;
+        const qreal lineGap = definition.displaysPlainText ? 2 : 0;
         displayLayout.beginLayout();
         for (QTextLine line = displayLayout.createLine(); line.isValid(); line = displayLayout.createLine()) {
-            line.setLineWidth(maxTextWidth);
+            line.setLineWidth(lineWidth);
             line.setPosition(QPointF(0, height));
             width = std::max(width, line.naturalTextWidth());
-            height += line.height();
+            height += line.height() + lineGap;
         }
         displayLayout.endLayout();
         displayContent = {std::ceil(width), std::max(std::ceil(height), QFontMetricsF(displayLayout.font()).height())};
+        if (definition.displaysPlainText) {
+            if (!textSizePinned) {
+                const qreal height = std::clamp(displayContent.height() + 2 * textPreviewPaddingY,
+                                                Graph::minTextPreviewHeight, textPreviewMaxHeight);
+                setCardSize({dimensions.width(), height});
+            }
+            textScroll = std::min(textScroll, textScrollLimit());
+        }
     }
 
     void fitDisplayText()
@@ -1134,6 +1362,10 @@ private:
     WaveformHover recordingHover;
     SpectrumFrame spectrum;
     QImage image;
+    QString boundFile;
+#ifdef Q_OS_WIN
+    std::unique_ptr<QFutureWatcher<QImage>> thumbnailWatcher;
+#endif
     int recordingRate = 1000;
     int configuredChannels = 1;
     QString pendingStatus;
@@ -1142,6 +1374,8 @@ private:
     QString shownText;
     QTextLayout displayLayout;
     QSizeF displayContent;
+    qreal textScroll = 0;
+    bool textSizePinned = false;
     ScopeFrame shownScope;
     bool paused = false;
 };
@@ -1202,6 +1436,8 @@ Canvas::Canvas(Graph &graph, QWidget *parent)
     setDragMode(RubberBandDrag);
     setViewportUpdateMode(BoundingRectViewportUpdate);
     setMouseTracking(true);
+    setAcceptDrops(true);
+    viewport()->setAcceptDrops(true);
     setFocusPolicy(Qt::StrongFocus);
     setRenderHint(QPainter::Antialiasing);
     repaintTimer.setInterval(32);
@@ -1217,13 +1453,26 @@ Canvas::Canvas(Graph &graph, QWidget *parent)
     QObject::connect(workspace, &QGraphicsScene::selectionChanged, this, &Canvas::selectionChanged);
 }
 
+Canvas::~Canvas()
+{
+    for (QThread *thread : std::as_const(csvLoadThreads)) {
+        thread->requestInterruption();
+        if (!thread->wait(5000))
+            QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    }
+}
+
 void Canvas::rebuild()
 {
     cancelWire();
+    clearFileDrop();
     resizingNode = QUuid{};
     waveformDrag.reset();
     hoveredWaveform = QUuid{};
     changedViewports.clear();
+    for (QThread *thread : std::as_const(csvLoadThreads))
+        thread->requestInterruption();
+    csvLoadSessions.clear();
     waveformPublishTimer.stop();
     nodes.clear();
     edges.clear();
@@ -1261,6 +1510,7 @@ void Canvas::setOpenGLViewport(bool enabled, bool announceRenderer)
     }
     const QPointF center = mapToScene(viewport()->rect().center());
     cancelWire();
+    clearFileDrop();
     setViewportUpdateMode(enabled ? FullViewportUpdate : BoundingRectViewportUpdate);
     if (enabled) {
         auto *gl = new QOpenGLWidget;
@@ -1274,6 +1524,7 @@ void Canvas::setOpenGLViewport(bool enabled, bool announceRenderer)
         setViewport(new QWidget);
     }
     viewport()->setMouseTracking(true);
+    viewport()->setAcceptDrops(true);
     centerOn(center);
     Q_EMIT openGLViewportChanged(enabled);
 }
@@ -1295,20 +1546,95 @@ void Canvas::addModule(const QString &type)
     addModuleAt(type, position);
 }
 
-void Canvas::addModuleAt(const QString &type, QPointF position)
+void Canvas::addModuleAt(const QString &type, QPointF position, const QString &filePath)
 {
-    constexpr double limit = Graph::nodePositionLimit;
-    position = {std::clamp(position.x(), -limit, limit), std::clamp(position.y(), -limit, limit)};
-    const QUuid id = graph.addNode(type, position);
+    const QUuid id = graph.addNode(type, boundedNodePosition(position));
     if (id.isNull())
         return;
+    if (!filePath.isEmpty())
+        graph.setParameter(id, filePathParameter, filePath);
     addNodeItem(*graph.node(id));
     Q_EMIT topologyChanged();
     selectNode(id);
-    ensureVisible(nodes.value(id), 28, 28);
+    if (filePath.isEmpty())
+        ensureVisible(nodes.value(id), 28, 28);
     setFocus();
     Q_EMIT graphChanged();
     viewport()->update();
+}
+
+void Canvas::addInsertedNodes(const QList<QUuid> &nodeIds)
+{
+    if (nodeIds.isEmpty())
+        return;
+    const QSet<QUuid> added(nodeIds.cbegin(), nodeIds.cend());
+    for (const QUuid &id : nodeIds) {
+        if (!nodes.contains(id)) {
+            if (const Node *node = graph.node(id))
+                addNodeItem(*node);
+        }
+    }
+    for (const Connection &edge : graph.connections()) {
+        if (added.contains(edge.from.node) && added.contains(edge.to.node) && !edges.contains(edge.id))
+            addEdgeItem(edge);
+    }
+    Q_EMIT topologyChanged();
+    workspace->clearSelection();
+    for (const QUuid &id : nodeIds) {
+        if (NodeItem *item = nodes.value(id))
+            item->setSelected(true);
+    }
+    if (NodeItem *first = nodes.value(nodeIds.first()))
+        ensureVisible(first, 32, 32);
+    Q_EMIT graphChanged();
+    viewport()->update();
+}
+
+void Canvas::copySelection()
+{
+    QList<QUuid> ids;
+    for (QGraphicsItem *item : workspace->selectedItems()) {
+        if (auto *node = qgraphicsitem_cast<NodeItem *>(item))
+            ids.append(node->id);
+    }
+    if (ids.isEmpty()) {
+        Q_EMIT message("请先选择要复制的模块。");
+        return;
+    }
+    const QByteArray data = graph.selectionJson(ids);
+    auto *mime = new QMimeData;
+    mime->setData("application/x-fantasyhost-nodes", data);
+    mime->setText(QString::fromUtf8(data));
+    QGuiApplication::clipboard()->setMimeData(mime);
+    Q_EMIT message(QString("已复制 %1 个模块").arg(ids.size()));
+}
+
+void Canvas::pasteClipboard(QPointF position)
+{
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    QByteArray data = mime ? mime->data("application/x-fantasyhost-nodes") : QByteArray();
+    if (data.isEmpty() && mime) {
+        const QByteArray text = mime->text().toUtf8();
+        if (text.startsWith('{'))
+            data = text;
+    }
+    if (data.isEmpty()) {
+        Q_EMIT message("剪贴板中没有可粘贴的模块。");
+        return;
+    }
+    QList<QUuid> added;
+    QString error;
+    if (!graph.paste(data, position, &added, error)) {
+        Q_EMIT message(error);
+        return;
+    }
+    addInsertedNodes(added);
+    Q_EMIT message(QString("已粘贴 %1 个模块").arg(added.size()));
+}
+
+QRectF Canvas::contentBounds() const
+{
+    return workspace->itemsBoundingRect();
 }
 
 void Canvas::addNodeItem(const Node &node)
@@ -1330,6 +1656,17 @@ void Canvas::addNodeItem(const Node &node)
     };
     nodes.insert(node.id, item);
     workspace->addItem(item);
+    if (item->definition.recordsWaveform) {
+        const QString csvPath = node.parameters.value("csvPath").toString();
+        if (!csvPath.isEmpty() && QFileInfo(csvPath).isFile()) {
+            QTimer::singleShot(0, this, [this, id = node.id, csvPath] {
+                const auto &edges = graph.connections();
+                if (std::none_of(edges.cbegin(), edges.cend(), [&](const Connection &edge) {
+                        return edge.to.node == id && graph.usesFileSource(edge.from); }))
+                    loadRecordingCsv(id, csvPath);
+            });
+        }
+    }
 }
 
 void Canvas::addEdgeItem(const Connection &edge)
@@ -1385,6 +1722,7 @@ void Canvas::removeSelection()
         graph.removeNode(id);
         dirtyNodes.remove(id);
         changedViewports.remove(id);
+        cancelRecordingCsv(id);
         if (hoveredWaveform == id)
             hoveredWaveform = QUuid{};
         if (waveformDrag && waveformDrag->node == id) {
@@ -1568,11 +1906,78 @@ void Canvas::fitRecording(const QUuid &id)
 void Canvas::clearRecording(const QUuid &id)
 {
     if (NodeItem *item = nodes.value(id); item && item->definition.recordsWaveform) {
+        cancelRecordingCsv(id);
         item->clearRecording(*graph.node(id));
         Q_EMIT recordingUpdated(id, 0);
         changedViewports.remove(id);
         Q_EMIT recordingViewportChanged(id);
     }
+}
+
+void Canvas::setRecordingFileSource(const QUuid &id, const QString &path)
+{
+    if (!path.isEmpty())
+        loadRecordingCsv(id, path, true);
+    else if (csvLoadSessions.value(id).fromFilePort)
+        cancelRecordingCsv(id);
+}
+
+void Canvas::cancelRecordingCsv(const QUuid &id)
+{
+    if (QThread *thread = csvLoadSessions.take(id).thread)
+        thread->requestInterruption();
+}
+
+void Canvas::loadRecordingCsv(const QUuid &id, const QString &path, bool fromFilePort)
+{
+    const Node *node = graph.node(id);
+    if (!node || !moduleDefinition(node->type)->recordsWaveform)
+        return;
+    const int rate = node->parameters.value("sampleRate").toInt(1000);
+    cancelRecordingCsv(id);
+    const quint64 session = ++nextCsvLoadSession;
+    struct Result {
+        std::shared_ptr<WaveformCsvImport> import;
+        QString error;
+    };
+    auto result = std::make_shared<Result>();
+    auto *thread = QThread::create([result, path, rate] {
+        auto import = std::make_shared<WaveformCsvImport>();
+        QString error;
+        if (import->load(path, rate, error))
+            result->import = std::move(import);
+        else
+            result->error = error;
+    });
+    csvLoadSessions.insert(id, {session, thread, fromFilePort});
+    csvLoadThreads.append(thread);
+    QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    QObject::connect(thread, &QThread::finished, this, [this, thread, result, id, path, session, fromFilePort] {
+        csvLoadThreads.removeOne(thread);
+        if (csvLoadSessions.value(id).number != session)
+            return;
+        csvLoadSessions.remove(id);
+        if (!result->import) {
+            Q_EMIT recordingCsvLoaded(id, path, false, result->error, fromFilePort);
+            return;
+        }
+        auto loaded = WaveformRecording::fromCsv(result->import);
+        if (!loaded) {
+            Q_EMIT recordingCsvLoaded(id, path, false, QString("CSV 中没有可用的波形样本。"), fromFilePort);
+            return;
+        }
+        NodeItem *item = nodes.value(id);
+        if (!item) {
+            Q_EMIT recordingCsvLoaded(id, path, false, QString("模块已不存在。"), fromFilePort);
+            return;
+        }
+        item->replaceRecording(std::move(loaded));
+        Q_EMIT recordingUpdated(id, item->recordingSamples());
+        Q_EMIT recordingFollowChanged(id, item->recordingFollowing());
+        scheduleRecordingViewport(id);
+        Q_EMIT recordingCsvLoaded(id, path, true, QString(), fromFilePort);
+    });
+    thread->start();
 }
 
 WaveformCsvSnapshot Canvas::recordingCsv(const QUuid &id) const
@@ -1604,7 +2009,7 @@ void Canvas::scheduleRepaint(const QUuid &id)
 
 void Canvas::scheduleRecordingViewport(const QUuid &id)
 {
-    if (NodeItem *item = nodes.value(id); item && item->definition.recordsWaveform && !item->ports(true).isEmpty()) {
+    if (NodeItem *item = nodes.value(id); item && item->hasRecordingViewport()) {
         changedViewports.insert(id);
         if (!waveformPublishTimer.isActive())
             waveformPublishTimer.start();
@@ -1617,7 +2022,7 @@ void Canvas::flushSamples()
         if (NodeItem *item = nodes.value(id)) {
             const QSizeF size = item->card().size();
             item->presentValues();
-            if (item->definition.displaysText) {
+            if (item->definition.displaysText || item->definition.displaysPlainText) {
                 if (size != item->card().size())
                     updateEdges(id);
                 Q_EMIT displayTextPresented(id, item->displayText());
@@ -1655,13 +2060,138 @@ void Canvas::drawBackground(QPainter *painter, const QRectF &bounds)
 
 void Canvas::drawForeground(QPainter *painter, const QRectF &)
 {
-    if (!nodes.isEmpty())
+    if (!fileDrop && !nodes.isEmpty())
         return;
     painter->save();
+    QRect targetArea;
+    if (fileDrop && !fileDrop->blocked) {
+        const NodeItem *target = nodes.value(fileDrop->target);
+        const QRectF outlined = target ? target->mapRectToScene(target->card())
+            : QRectF(boundedNodePosition(mapToScene(fileDrop->cursor)), fileCardSize);
+        if (target)
+            targetArea = mapFromScene(outlined).boundingRect();
+        QPen outline(colors.accent, 2, target ? Qt::SolidLine : Qt::DashLine);
+        outline.setCosmetic(true);
+        QColor fill = colors.accent;
+        fill.setAlpha(36);
+        painter->setPen(outline);
+        painter->setBrush(fill);
+        painter->drawRoundedRect(outlined, cardRadius, cardRadius);
+    }
     painter->resetTransform();
-    painter->setPen(colors.muted);
-    painter->drawText(viewport()->rect(), Qt::AlignCenter, "双击左侧模块，或在画布上右键添加");
+    if (!fileDrop) {
+        painter->setPen(colors.muted);
+        painter->drawText(viewport()->rect(), Qt::AlignCenter, "双击左侧模块、右键添加，或拖入文件");
+    } else {
+        const QString action = fileDrop->blocked ? "拖到空白处或文件模块"
+            : fileDrop->target.isNull() ? "松开创建文件模块" : "松开替换绑定";
+        const int maxWidth = std::min(340, viewport()->width() - 24);
+        if (maxWidth > 52) {
+            const QFontMetrics metrics = painter->fontMetrics();
+            const QString name = metrics.elidedText(fileDisplayName(fileDrop->path), Qt::ElideMiddle, maxWidth - 44);
+            const int width = std::min(maxWidth, std::max(metrics.horizontalAdvance(name), metrics.horizontalAdvance(action)) + 44);
+            const int x = std::clamp(fileDrop->cursor.x() + 12, 8, viewport()->width() - width - 8);
+            int y = fileDrop->cursor.y() >= 60 ? fileDrop->cursor.y() - 56 : fileDrop->cursor.y() + 20;
+            if (!targetArea.isNull() && targetArea.top() >= 64)
+                y = targetArea.top() - 56;
+            else if (!targetArea.isNull() && targetArea.bottom() <= viewport()->height() - 64)
+                y = targetArea.bottom() + 8;
+            const QRectF badge(x, y, width, 48);
+            const QColor border = fileDrop->blocked ? colors.error : colors.accent;
+            painter->setRenderHint(QPainter::Antialiasing);
+            painter->setPen(QPen(border, 1));
+            painter->setBrush(colors.card);
+            painter->drawRoundedRect(badge, 7, 7);
+            paintWorkspaceIcon(*painter, WorkspaceIcon::File, QRectF(x + 11, y + 13, 22, 22), border);
+            painter->setPen(colors.text);
+            painter->drawText(badge.adjusted(37, 5, -7, -24), Qt::AlignVCenter,
+                              metrics.elidedText(action, Qt::ElideRight, width - 44));
+            painter->setPen(colors.muted);
+            painter->drawText(badge.adjusted(37, 24, -7, -5), Qt::AlignVCenter, name);
+        }
+    }
     painter->restore();
+}
+
+void Canvas::updateFileDrop(const QPoint &position)
+{
+    const auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(position));
+    fileDrop->cursor = position;
+    fileDrop->blocked = node && node->definition.id != fileModuleType;
+    fileDrop->target = node && !fileDrop->blocked ? node->id : QUuid{};
+    viewport()->update();
+}
+
+void Canvas::clearFileDrop()
+{
+    if (fileDrop) {
+        fileDrop.reset();
+        viewport()->update();
+    }
+}
+
+void Canvas::dragEnterEvent(QDragEnterEvent *event)
+{
+    clearFileDrop();
+    const auto urls = event->mimeData()->urls();
+    if (urls.size() != 1 || !urls.first().isLocalFile() || !event->possibleActions().testFlag(Qt::CopyAction)) {
+        event->ignore();
+        return;
+    }
+    const QString path = urls.first().toLocalFile();
+    const auto *parameter = parameterDefinition(*moduleDefinition(fileModuleType), filePathParameter);
+    if (path.isEmpty() || !acceptsParameter(*parameter, path) || QFileInfo(path).isDir()) {
+        event->ignore();
+        return;
+    }
+    fileDrop.emplace();
+    fileDrop->path = path;
+    updateFileDrop(event->position().toPoint());
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+void Canvas::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (fileDrop) {
+        updateFileDrop(event->position().toPoint());
+        if (!fileDrop->blocked) {
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            return;
+        }
+    }
+    event->ignore();
+}
+
+void Canvas::dragLeaveEvent(QDragLeaveEvent *event)
+{
+    clearFileDrop();
+    event->accept();
+}
+
+void Canvas::dropEvent(QDropEvent *event)
+{
+    if (!fileDrop) {
+        event->ignore();
+        return;
+    }
+    updateFileDrop(event->position().toPoint());
+    const FileDrop drop = *fileDrop;
+    clearFileDrop();
+    if (drop.blocked) {
+        event->ignore();
+        return;
+    }
+    if (drop.target.isNull()) {
+        addModuleAt(fileModuleType, mapToScene(drop.cursor), drop.path);
+    } else {
+        Q_EMIT fileBindingRequested(drop.target, drop.path);
+        if (selectedNode() != drop.target)
+            selectNode(drop.target);
+    }
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }
 
 bool Canvas::viewportEvent(QEvent *event)
@@ -1696,7 +2226,12 @@ bool Canvas::viewportEvent(QEvent *event)
         if (const auto hit = portAt(help->pos())) {
             if (const NodeItem *item = nodes.value(hit->endpoint.node)) {
                 if (const auto *port = item->port(hit->output, hit->endpoint.port)) {
-                    QToolTip::showText(help->globalPos(), port->label, viewport());
+                    QString label = port->label;
+                    if (port->type == DataType::FileRead)
+                        label += hit->output ? " · 向相连模块提供文件路径" : " · 接收文件模块提供的路径";
+                    else if (port->type == DataType::FileWrite)
+                        label += hit->output ? " · 使用相连文件模块的写入路径" : " · 向相连模块提供写入路径";
+                    QToolTip::showText(help->globalPos(), label, viewport());
                     return true;
                 }
             }
@@ -1726,6 +2261,10 @@ void Canvas::wheelEvent(QWheelEvent *event)
     if (!spaceHeld && !wireStart && panButton == Qt::NoButton) {
         if (auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(cursor))) {
             const QPointF position = node->mapFromScene(mapToScene(cursor));
+            if (!event->modifiers().testFlag(Qt::ControlModifier) && node->scrollPlainText(position, vertical)) {
+                event->accept();
+                return;
+            }
             const WaveformHit hit = node->recordingHit(position);
             if (hit.isAxis() && !node->onResizeGrip(position)) {
                 const double steps = hit.region == WaveformRegion::TimeAxis && std::abs(horizontal) > std::abs(vertical)
@@ -1918,8 +2457,14 @@ void Canvas::mouseDoubleClickEvent(QMouseEvent *event)
     const QPoint point = event->position().toPoint();
     if (event->button() == Qt::LeftButton && panButton == Qt::NoButton && !spaceHeld && !wireStart && !portAt(point)) {
         auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(point));
-        if (node && node->definition.displaysText) {
-            Q_EMIT textEditRequested(node->id);
+        if (node && (node->definition.displaysText || node->definition.displaysPlainText || node->definition.id == fileModuleType)) {
+            if (node->definition.displaysText || node->definition.displaysPlainText)
+                Q_EMIT textEditRequested(node->id);
+            else {
+                if (selectedNode() != node->id)
+                    selectNode(node->id);
+                Q_EMIT fileBrowseRequested(node->id);
+            }
             event->accept();
             return;
         }
@@ -1999,14 +2544,17 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
             if (error.isEmpty()) {
                 const Endpoint &from = wireStart->output ? wireStart->endpoint : target->endpoint;
                 const Endpoint &to = wireStart->output ? target->endpoint : wireStart->endpoint;
-                QUuid replaced;
+                QList<QUuid> replaced;
                 const QUuid id = graph.connect(from, to, &replaced, error);
                 if (!id.isNull()) {
-                    removeEdgeItem(replaced);
+                    for (const QUuid &edge : replaced)
+                        removeEdgeItem(edge);
                     addEdgeItem(graph.connections().value(id));
                     Q_EMIT topologyChanged();
                     Q_EMIT graphChanged();
-                    Q_EMIT message(replaced.isNull() ? "已连接端口" : "已替换输入连接");
+                    Q_EMIT message(replaced.isEmpty() ? QString("已连接端口")
+                        : replaced.size() == 1 ? QString("已替换输入连接")
+                        : QString("已切换输入来源，替换 %1 条连线").arg(replaced.size()));
                 }
             }
             if (!error.isEmpty())
@@ -2029,9 +2577,21 @@ void Canvas::contextMenuEvent(QContextMenuEvent *event)
             workspace->clearSelection();
             item->setSelected(true);
         }
+        if (const auto *node = qgraphicsitem_cast<NodeItem *>(item); node && node->definition.id == fileModuleType) {
+            menu.addAction("选择文件…", this, [this, id = node->id] { Q_EMIT fileBrowseRequested(id); });
+            if (!graph.node(node->id)->parameters.value(filePathParameter).toString().isEmpty())
+                menu.addAction("解除绑定", this, [this, id = node->id] { Q_EMIT fileBindingRequested(id, {}); });
+            menu.addSeparator();
+        }
+        menu.addAction("复制", this, &Canvas::copySelection)->setShortcut(QKeySequence::Copy);
+        menu.addAction("粘贴", this, [this, position = mapToScene(event->pos())] { pasteClipboard(position); })
+            ->setShortcut(QKeySequence::Paste);
+        menu.addSeparator();
         menu.addAction("删除选中项", this, &Canvas::removeSelection);
     } else {
         const QPointF position = mapToScene(event->pos());
+        menu.addAction("粘贴", this, [this, position] { pasteClipboard(position); })->setShortcut(QKeySequence::Paste);
+        menu.addSeparator();
         for (const ModuleDefinition &definition : moduleDefinitions()) {
             menu.addAction(definition.name, this, [this, id = definition.id, position] { addModuleAt(id, position); });
         }
@@ -2041,7 +2601,14 @@ void Canvas::contextMenuEvent(QContextMenuEvent *event)
 
 void Canvas::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_Delete) {
+    if (event->matches(QKeySequence::Copy)) {
+        copySelection();
+    } else if (event->matches(QKeySequence::Paste)) {
+        const QPoint cursor = viewport()->mapFromGlobal(QCursor::pos());
+        const QPointF position = viewport()->rect().contains(cursor)
+            ? mapToScene(cursor) : mapToScene(viewport()->rect().center());
+        pasteClipboard(position);
+    } else if (event->key() == Qt::Key_Delete) {
         removeSelection();
     } else if (event->key() == Qt::Key_Space) {
         if (!event->isAutoRepeat()) {

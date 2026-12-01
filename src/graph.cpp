@@ -1,7 +1,9 @@
 #include "graph.h"
+#include "filemodule.h"
 #include "imageviewer.h"
 #include "openmv.h"
 #include "scope.h"
+#include "textdisplay.h"
 
 #include <QFile>
 #include <QJsonArray>
@@ -41,10 +43,11 @@ void normalizeParameters(const ModuleDefinition &definition, QJsonObject &parame
         parameters.insert("triggerChannel", scopeChannels(parameters));
 }
 
-bool validScopeSize(QSizeF size)
+bool validNodeSize(QSizeF size, const ModuleDefinition &definition)
 {
+    const double minimumHeight = definition.displaysPlainText ? Graph::minTextPreviewHeight : Graph::minScopeHeight;
     return size.width() >= Graph::minScopeWidth && size.width() <= Graph::maxScopeSize
-        && size.height() >= Graph::minScopeHeight && size.height() <= Graph::maxScopeSize;
+        && size.height() >= minimumHeight && size.height() <= Graph::maxScopeSize;
 }
 
 QPointF migratedViewerPosition(const Graph &graph, const Node &camera, QSizeF size)
@@ -94,10 +97,10 @@ void Graph::moveNode(const QUuid &id, QPointF position)
 bool Graph::resizeNode(const QUuid &id, QSizeF size)
 {
     const auto found = nodes_.find(id);
-    if (found == nodes_.end() || !validScopeSize(size) || found->customSize == size)
+    if (found == nodes_.end() || found->customSize == size)
         return false;
     const auto *definition = moduleDefinition(found->type);
-    if (!definition->resizable())
+    if (!definition->resizable() || !validNodeSize(size, *definition))
         return false;
     found->customSize = size;
     return true;
@@ -149,6 +152,20 @@ void Graph::removeNode(const QUuid &id)
 
 void Graph::removeConnection(const QUuid &id) { connections_.remove(id); }
 
+bool Graph::usesFileSource(const Endpoint &output) const
+{
+    const Node *source = node(output.node);
+    return source && source->type == fileModuleType && output.port == fileReadPort;
+}
+
+bool Graph::conflictsWithInput(const Connection &existing, const Endpoint &from, const Endpoint &to) const
+{
+    if (existing.to.node != to.node)
+        return false;
+    return existing.to.port == to.port
+        || (moduleDefinition(node(to.node)->type)->recordsWaveform && (usesFileSource(existing.from) || usesFileSource(from)));
+}
+
 QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool replaceInput) const
 {
     const Node *source = node(from.node);
@@ -161,11 +178,15 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
         && (output->type == DataType::Bytes || output->type == DataType::Number || output->type == DataType::Color);
     const bool singleToBundle = input->type == DataType::Waveform && output->type == DataType::WaveformChannel;
     const bool imageInput = input->type == DataType::ImageOrBytes && (output->type == DataType::Image || output->type == DataType::Bytes);
+    const bool fileInput = input->acceptsFile && output->type == DataType::FileRead;
     const bool switchInput = input->type == DataType::Switch
         && (output->type == DataType::Number || output->type == DataType::Bytes || output->type == DataType::Control);
     const bool colorInput = input->type == DataType::Color
         && (output->type == DataType::Number || output->type == DataType::Bytes || output->type == DataType::Control);
-    if (output->type != input->type && !scalarInput && !singleToBundle && !imageInput && !switchInput && !colorInput) {
+    if (output->type != input->type && !scalarInput && !singleToBundle && !imageInput && !fileInput && !switchInput && !colorInput) {
+        if (input->type == DataType::FileWrite || output->type == DataType::FileWrite
+            || input->type == DataType::FileRead || output->type == DataType::FileRead)
+            return "请选择对应的文件路径端口。";
         if (input->type == DataType::Switch)
             return "开关输入接受数值、开关字节或启停控制信号。";
         if (input->type == DataType::Color)
@@ -177,23 +198,32 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
         if (output->type == DataType::Waveform)
             return "「视口波形」只能接到频谱分析仪的波形输入，或下一个滤波器。";
         if (input->type == DataType::ImageOrBytes)
-            return "图形查看器接受图像帧或图片字节。";
+            return "图像查看器接受图像帧、图片数据或文件绑定。";
         return "端口的数据类型不匹配。";
     }
     if (from.node == to.node)
         return "端口必须属于不同的模块。";
+    if (output->type == DataType::FileWrite && (target->type != fileModuleType || to.port != fileWritePort))
+        return "请把写入模块连接到文件模块的「写入」端口。";
 
     QMultiHash<QUuid, QUuid> downstream;
     for (const Connection &connection : connections_) {
-        if (connection.to == to) {
-            if (connection.from == from)
+        if (conflictsWithInput(connection, from, to)) {
+            if (connection.to == to && connection.from == from)
                 return "这两个端口已经相连。";
             if (!replaceInput)
-                return "每个输入端口只能连接一个输出。";
+                return connection.to == to ? "每个输入端口只能连接一个输出。" : "波形记录器只能连接一种输入来源。";
             continue;
         }
+        if (output->type == DataType::FileWrite && connection.from == from)
+            return "每个文件写入输出只能绑定一个目标。";
+        // A writer's target binding does not carry downstream packets.
+        if (connection.to.port == fileWritePort && node(connection.to.node)->type == fileModuleType)
+            continue;
         downstream.insert(connection.from.node, connection.to.node);
     }
+    if (output->type == DataType::FileWrite)
+        return {};
 
     QList<QUuid> pending{to.node};
     QSet<QUuid> visited{to.node};
@@ -211,19 +241,20 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
     return {};
 }
 
-QUuid Graph::connect(const Endpoint &from, const Endpoint &to, QUuid *replaced, QString &error)
+QUuid Graph::connect(const Endpoint &from, const Endpoint &to, QList<QUuid> *replaced, QString &error)
 {
     error = connectionError(from, to, replaced != nullptr);
     if (!error.isEmpty())
         return {};
 
     if (replaced) {
-        *replaced = QUuid{};
-        for (auto it = connections_.begin(); it != connections_.end(); ++it) {
-            if (it->to == to) {
-                *replaced = it.key();
-                connections_.erase(it);
-                break;
+        replaced->clear();
+        for (auto it = connections_.begin(); it != connections_.end();) {
+            if (conflictsWithInput(it.value(), from, to)) {
+                replaced->append(it.key());
+                it = connections_.erase(it);
+            } else {
+                ++it;
             }
         }
     }
@@ -265,12 +296,18 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         error = file.errorString();
         return false;
     }
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    const QByteArray data = file.readAll();
     if (file.error() != QFile::NoError) {
         error = file.errorString();
         return false;
     }
+    return fromJson(data, graph, error);
+}
+
+bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
+{
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
     if (parseError.error != QJsonParseError::NoError) {
         error = QString("工程文件 JSON 无法解析：%1").arg(parseError.errorString());
         return false;
@@ -285,6 +322,7 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
     Graph candidate;
     QMap<QUuid, QSizeF> legacyCameraPreviews;
     QSet<QUuid> legacyRgbTargets;
+    QSet<QUuid> legacyFiles;
     const QJsonArray edges = root.value("connections").toArray();
     for (const QJsonValue &entry : edges) {
         const Endpoint target = readEndpoint(entry.toObject().value("to"));
@@ -310,6 +348,18 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         }
         QJsonObject parameters = defaultParameters(*definition);
         QJsonObject values = object.value("parameters").toObject();
+        if (type == fileModuleType)
+            values.remove("access");
+        if (type == fileModuleType && (values.contains("fileMode") || values.contains("writeMode"))) {
+            const QJsonValue mode = values.take("fileMode");
+            const QJsonValue writeMode = values.take("writeMode");
+            if ((!mode.isUndefined() && mode != "read" && mode != "write")
+                || (!writeMode.isUndefined() && writeMode != "append" && writeMode != "truncate")) {
+                error = "工程包含无效的文件模式。";
+                return false;
+            }
+            legacyFiles.insert(id);
+        }
         const bool camera = type == openMvType;
         if (camera && !migrateOpenMvRgbSettings(values, legacyRgbTargets.contains(id))) {
             error = "工程包含无效的 OpenMV RGB 灯参数。";
@@ -333,7 +383,7 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         if (!layoutSize.isUndefined()) {
             const QJsonObject dimensions = layoutSize.toObject();
             size = {dimensions.value("width").toDouble(), dimensions.value("height").toDouble()};
-            if ((!definition->resizable() && !camera) || !validScopeSize(size)) {
+            if ((!definition->resizable() && !camera) || !validNodeSize(size, *definition)) {
                 error = QString("模块 %1 的画布尺寸无效。").arg(definition->name);
                 return false;
             }
@@ -343,15 +393,41 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
         candidate.nodes_.insert(id, Node{id, type, {x.toDouble(), y.toDouble()}, parameters, camera ? QSizeF{} : size});
     }
 
+    QHash<QUuid, QString> legacyFileInputs;
+    for (const QJsonValue &entry : edges) {
+        const QJsonObject object = entry.toObject();
+        const Endpoint to = readEndpoint(object.value("to"));
+        const Node *target = candidate.node(to.node);
+        if (to.port != "fileSource" || !target || !candidate.usesFileSource(readEndpoint(object.value("from"))))
+            continue;
+        if (target->type == imageViewerType)
+            legacyFileInputs.insert(to.node, imagePort);
+        else if (target->type == textDisplayType)
+            legacyFileInputs.insert(to.node, textInputPort);
+        else if (moduleDefinition(target->type)->recordsWaveform)
+            legacyFileInputs.insert(to.node, channelPortId(0));
+    }
+    QSet<QUuid> edgeIds;
     for (const QJsonValue &entry : edges) {
         const QJsonObject object = entry.toObject();
         const QUuid id(object.value("id").toString());
-        if (id.isNull() || candidate.connections_.contains(id)) {
+        if (id.isNull() || edgeIds.contains(id)) {
             error = "工程包含无效或重复的连线标识。";
             return false;
         }
+        edgeIds.insert(id);
         const Endpoint from = readEndpoint(object.value("from"));
-        const Endpoint to = readEndpoint(object.value("to"));
+        Endpoint to = readEndpoint(object.value("to"));
+        if ((legacyFiles.contains(from.node) && from.port == "out")
+            || (legacyFiles.contains(to.node) && to.port == "in"))
+            continue;
+        if (const auto migrated = legacyFileInputs.constFind(to.node); migrated != legacyFileInputs.cend()) {
+            if (to.port == "fileSource" && candidate.usesFileSource(from))
+                to.port = migrated.value();
+            else if (!candidate.usesFileSource(from)
+                     && (to.port == migrated.value() || moduleDefinition(candidate.node(to.node)->type)->recordsWaveform))
+                continue;
+        }
         error = candidate.connectionError(from, to, false);
         if (!error.isEmpty())
             return false;
@@ -366,5 +442,102 @@ bool Graph::load(const QString &path, Graph &graph, QString &error)
             return false;
     }
     graph = std::move(candidate);
+    return true;
+}
+
+QByteArray Graph::selectionJson(const QList<QUuid> &ids) const
+{
+    QList<QUuid> selected;
+    QSet<QUuid> seen;
+    for (const QUuid &id : ids) {
+        if (nodes_.contains(id) && !seen.contains(id)) {
+            seen.insert(id);
+            selected.append(id);
+        }
+    }
+    QJsonArray nodes;
+    for (const QUuid &id : selected) {
+        const Node &node = nodes_[id];
+        QJsonObject entry{{"id", uuidText(node.id)}, {"type", node.type},
+                          {"x", node.position.x()}, {"y", node.position.y()}, {"parameters", node.parameters}};
+        if (node.customSize.isValid())
+            entry.insert("size", QJsonObject{{"width", node.customSize.width()}, {"height", node.customSize.height()}});
+        nodes.append(entry);
+    }
+    QJsonArray connections;
+    for (const Connection &edge : connections_) {
+        if (seen.contains(edge.from.node) && seen.contains(edge.to.node))
+            connections.append(QJsonObject{{"id", uuidText(edge.id)}, {"from", endpointJson(edge.from)},
+                                           {"to", endpointJson(edge.to)}});
+    }
+    const QJsonDocument document(QJsonObject{{"format", "FantasyHost"}, {"version", 1},
+                                             {"nodes", nodes}, {"connections", connections}});
+    return document.toJson();
+}
+
+bool Graph::paste(const QByteArray &data, QPointF topLeft, QList<QUuid> *added, QString &error)
+{
+    Graph parsed;
+    if (!fromJson(data, parsed, error))
+        return false;
+    return insertGraph(parsed, topLeft, added, error);
+}
+
+bool Graph::insertGraph(const Graph &source, QPointF topLeft, QList<QUuid> *added, QString &error)
+{
+    if (source.nodes().isEmpty()) {
+        error = "没有可加入的模块。";
+        return false;
+    }
+    QPointF origin;
+    bool first = true;
+    for (const Node &node : source.nodes()) {
+        if (first) {
+            origin = node.position;
+            first = false;
+        } else {
+            origin.setX(std::min(origin.x(), node.position.x()));
+            origin.setY(std::min(origin.y(), node.position.y()));
+        }
+    }
+    const QPointF offset = topLeft - origin;
+    constexpr double limit = Graph::nodePositionLimit;
+
+    QMap<QUuid, QUuid> remap;
+    QList<QUuid> insertedNodes;
+    QList<QUuid> insertedEdges;
+    const auto rollback = [this, &insertedEdges, &insertedNodes] {
+        for (const QUuid &id : insertedEdges)
+            connections_.remove(id);
+        for (const QUuid &id : insertedNodes)
+            nodes_.remove(id);
+    };
+    for (const Node &node : source.nodes()) {
+        const QUuid id = QUuid::createUuid();
+        remap.insert(node.id, id);
+        Node copy = node;
+        copy.id = id;
+        copy.position = {std::clamp(node.position.x() + offset.x(), -limit, limit),
+                         std::clamp(node.position.y() + offset.y(), -limit, limit)};
+        nodes_.insert(id, copy);
+        insertedNodes.append(id);
+    }
+    for (const Connection &edge : source.connections()) {
+        if (!remap.contains(edge.from.node) || !remap.contains(edge.to.node))
+            continue;
+        const Endpoint from{remap.value(edge.from.node), edge.from.port};
+        const Endpoint to{remap.value(edge.to.node), edge.to.port};
+        const QString problem = connectionError(from, to, false);
+        if (!problem.isEmpty()) {
+            error = problem;
+            rollback();
+            return false;
+        }
+        const QUuid id = QUuid::createUuid();
+        connections_.insert(id, Connection{id, from, to});
+        insertedEdges.append(id);
+    }
+    if (added)
+        *added = insertedNodes;
     return true;
 }

@@ -2,10 +2,12 @@
 
 #include "canvas.h"
 #include "colorpicker.h"
+#include "filemodule.h"
 #include "imageviewer.h"
 #include "openmv.h"
 #include "scope.h"
 #include "screencolorpicker.h"
+#include "textdisplay.h"
 #include "waveform.h"
 
 #include <QAction>
@@ -14,12 +16,14 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QColorDialog>
+#include <QCoreApplication>
 #include <QDockWidget>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QIntValidator>
@@ -52,6 +56,7 @@
 #include <QTextCursor>
 #include <QVBoxLayout>
 #include <QtMath>
+#include <algorithm>
 #include <memory>
 #ifdef Q_OS_WIN
 #include "windowstitlebar.h"
@@ -89,6 +94,8 @@ void showColor(QPushButton &button, const QColor &color)
 }
 
 const QString projectFilter = "FantasyHost 工程 (*.fhgraph)";
+const QString csvFilter = "CSV 文件 (*.csv)";
+const QString lastProjectSetting = "project/lastFile";
 const QString appearanceSetting = "view/appearance";
 const QString windowGeometrySetting = "windowGeometry";
 const QString windowFrameSetting = "windowFrame";
@@ -100,9 +107,10 @@ const QMap<QString, WorkspaceIcon> moduleIcons{
     {"control", WorkspaceIcon::Control}, {colorPickerType, WorkspaceIcon::Color},
     {"serial", WorkspaceIcon::Serial}, {openMvType, WorkspaceIcon::Camera}, {imageViewerType, WorkspaceIcon::Image},
     {"scope", WorkspaceIcon::Waveform},
-    {"recorder", WorkspaceIcon::Recorder}, {"text", WorkspaceIcon::Text},
+    {"recorder", WorkspaceIcon::Recorder}, {formattedTextType, WorkspaceIcon::Text}, {textDisplayType, WorkspaceIcon::Text},
     {"spectrum", WorkspaceIcon::Spectrum},
     {"filter", WorkspaceIcon::Filter},
+    {fileModuleType, WorkspaceIcon::File},
 };
 
 #ifdef Q_OS_WIN
@@ -343,7 +351,10 @@ MainWindow::MainWindow(QWidget *parent)
     statusBar()->addPermanentWidget(zoomStatus);
 
     connect(canvas, &Canvas::graphChanged, this, &MainWindow::markModified);
-    connect(canvas, &Canvas::topologyChanged, this, [this] { runner.sync(graph); });
+    connect(canvas, &Canvas::topologyChanged, this, [this] {
+        runner.sync(graph);
+        recordingFileDestinations.removeIf([this](QHash<QUuid, QString>::iterator item) { return !graph.node(item.key()); });
+    });
     connect(canvas, &Canvas::controlActivated, &runner, &GraphRunner::activateControl);
     connect(canvas, &Canvas::colorPicked, this, [this](const QUuid &id, const QColor &color) {
         setParameter(id, colorPort, color.name());
@@ -368,6 +379,12 @@ MainWindow::MainWindow(QWidget *parent)
         inspectorDock->raise();
         if (auto *editor = inspectorDock->findChild<QPlainTextEdit *>("textTemplateInput"))
             editor->setFocus(Qt::MouseFocusReason);
+        else if (textDisplayPreview)
+            textDisplayPreview->setFocus(Qt::MouseFocusReason);
+    });
+    connect(canvas, &Canvas::fileBrowseRequested, this, &MainWindow::chooseFileBinding);
+    connect(canvas, &Canvas::fileBindingRequested, this, [this](const QUuid &id, const QString &path) {
+        setParameter(id, filePathParameter, path);
     });
     connect(&runner, &GraphRunner::controlStateChanged, canvas, &Canvas::setControlState);
     connect(canvas, &Canvas::selectionChanged, this, &MainWindow::refreshInspector);
@@ -384,6 +401,27 @@ MainWindow::MainWindow(QWidget *parent)
     };
     connect(canvas, &Canvas::recordingViewportChanged, this, publishViewport);
     connect(&runner, &GraphRunner::waveformRequested, this, publishViewport);
+    connect(&runner, &GraphRunner::recordingFileSourceChanged, canvas, &Canvas::setRecordingFileSource);
+    connect(&runner, &GraphRunner::recordingFileDestinationChanged, this, [this](const QUuid &id, const QString &path) {
+        if (path.isEmpty())
+            recordingFileDestinations.remove(id);
+        else
+            recordingFileDestinations.insert(id, path);
+        if (id == inspectedNode)
+            QTimer::singleShot(0, this, [this, id] { if (id == inspectedNode) refreshInspector(); });
+    });
+    connect(canvas, &Canvas::recordingCsvLoaded, this, [this](const QUuid &id, const QString &path, bool success,
+                                                            const QString &error, bool fromFilePort) {
+        if (success) {
+            if (const Node *node = graph.node(id); !fromFilePort && node && node->parameters.value("csvPath").toString() != path)
+                setParameter(id, "csvPath", path);
+            statusBar()->showMessage(QString("已从 %1 读取波形").arg(QFileInfo(path).fileName()), 4500);
+        } else {
+            statusBar()->showMessage(QString("读取 %1 失败：%2").arg(QFileInfo(path).fileName(), error), 8500);
+        }
+        if (id == inspectedNode)
+            refreshInspector();
+    });
     connect(canvas, &Canvas::displayTextPresented, this, [this](const QUuid &id, const QString &text) {
         if (textDisplayPreview && id == inspectedNode)
             textDisplayPreview->setPlainText(text);
@@ -437,6 +475,7 @@ MainWindow::MainWindow(QWidget *parent)
     restoreWindowState();
     canvas->setFocus();
     QTimer::singleShot(0, canvas, &Canvas::fitGraph);
+    QTimer::singleShot(0, this, &MainWindow::restoreLastProject);
 }
 
 MainWindow::~MainWindow()
@@ -462,6 +501,8 @@ void MainWindow::createActions()
     newAction->setShortcut(QKeySequence::New);
     QAction *openAction = file->addAction("打开工程…", this, &MainWindow::chooseProject);
     openAction->setShortcut(QKeySequence::Open);
+    QAction *importAction = file->addAction("导入工程…", this, &MainWindow::importProject);
+    importAction->setToolTip("把另一个工程的模块加入当前画布");
     QAction *saveAction = file->addAction("保存工程", this, [this] { saveProject(); });
     saveAction->setShortcut(QKeySequence::Save);
     file->addAction("另存为…", this, [this] { saveProject(true); })->setShortcut(QKeySequence::SaveAs);
@@ -881,7 +922,13 @@ void MainWindow::refreshInspector()
     font.setPointSizeF(font.pointSizeF() + 3);
     name->setFont(font);
     inspectorLayout->addWidget(name);
-    inspectorLayout->addWidget(wrappedLabel(definition.description, pane));
+    if (!definition.displaysImage && !definition.displaysPlainText)
+        inspectorLayout->addWidget(wrappedLabel(definition.description, pane));
+    if (definition.id == fileModuleType) {
+        createFileControls(pane, *node);
+        inspectorLayout->addStretch();
+        return;
+    }
     if (!definition.displaysText) {
         const QString status = runner.status(id);
         nodeStatus = wrappedLabel(status.isEmpty() ? QString("等待输入") : status, pane);
@@ -891,6 +938,15 @@ void MainWindow::refreshInspector()
             showNodeStatus(*nodeStatus, status);
         }
         inspectorLayout->addWidget(nodeStatus);
+    }
+    if (definition.displaysPlainText) {
+        textDisplayPreview = new QPlainTextEdit(canvas->nodeDisplayText(id), pane);
+        textDisplayPreview->setObjectName("textDisplayPreview");
+        textDisplayPreview->setAccessibleName("文本内容");
+        textDisplayPreview->setReadOnly(true);
+        textDisplayPreview->setMinimumHeight(180);
+        inspectorLayout->addWidget(textDisplayPreview, 1);
+        return;
     }
     if (definition.scope)
         createScopeControls(pane, id);
@@ -935,6 +991,8 @@ void MainWindow::refreshInspector()
     else
         delete mainFormPane;
     for (const ParameterDefinition &parameter : definition.parameters) {
+        if (parameter.kind == ParameterKind::Path)
+            continue;
         const bool stream = definition.id == "filter" && node->parameters.value("processType").toString() == "stream";
         if ((definition.displaysSpectrum || (definition.id == "filter" && !stream)) && parameter.id == "channels"
             && node->parameters.value("inputLayout") != "ports")
@@ -1267,6 +1325,47 @@ void MainWindow::createSerialControls(QWidget *pane, const Node &node)
     refreshSerialPreview();
 }
 
+void MainWindow::createFileControls(QWidget *pane, const Node &node)
+{
+    const QUuid id = node.id;
+    auto *pathRow = new QWidget(pane);
+    auto *pathLayout = new QHBoxLayout(pathRow);
+    pathLayout->setContentsMargins(0, 0, 0, 0);
+    auto *pathEdit = new QLineEdit(QDir::toNativeSeparators(node.parameters.value(filePathParameter).toString()), pathRow);
+    pathEdit->setObjectName("filePath");
+    pathEdit->setAccessibleName("文件路径");
+    pathEdit->setPlaceholderText("输入文件路径");
+    auto *browse = new QPushButton("浏览…", pathRow);
+    browse->setObjectName("fileBrowse");
+    pathLayout->addWidget(pathEdit, 1);
+    pathLayout->addWidget(browse);
+    connect(pathEdit, &QLineEdit::editingFinished, this, [this, id, pathEdit] {
+        const Node *current = graph.node(id);
+        if (!current)
+            return;
+        const QString path = QDir::fromNativeSeparators(pathEdit->text());
+        const auto *parameter = parameterDefinition(*moduleDefinition(fileModuleType), filePathParameter);
+        if (!acceptsParameter(*parameter, path) || (!path.isEmpty() && QFileInfo(path).isDir())) {
+            pathEdit->setText(QDir::toNativeSeparators(current->parameters.value(filePathParameter).toString()));
+            statusBar()->showMessage("请输入有效的文件路径。", 4500);
+            return;
+        }
+        setParameter(id, filePathParameter, path);
+    });
+    connect(browse, &QPushButton::clicked, this, [this, id] { chooseFileBinding(id); });
+    inspectorLayout->addWidget(pathRow);
+}
+
+void MainWindow::chooseFileBinding(const QUuid &id)
+{
+    const Node *node = graph.node(id);
+    if (!node || node->type != fileModuleType)
+        return;
+    const QString path = QFileDialog::getOpenFileName(this, "选择绑定的文件", node->parameters.value(filePathParameter).toString());
+    if (!path.isEmpty())
+        setParameter(id, filePathParameter, path);
+}
+
 void MainWindow::createScopeControls(QWidget *pane, const QUuid &id)
 {
     auto *section = new QWidget(pane);
@@ -1292,6 +1391,11 @@ void MainWindow::createScopeControls(QWidget *pane, const QUuid &id)
 
 void MainWindow::createRecorderControls(QWidget *pane, const QUuid &id)
 {
+    const Node *node = graph.node(id);
+    if (!node)
+        return;
+    const bool linkedDestination = hasRecordingFileDestination(id);
+    const QString csvPath = linkedDestination ? recordingFileDestinations.value(id) : node->parameters.value("csvPath").toString();
     auto *section = new QWidget(pane);
     auto *layout = new QVBoxLayout(section);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -1312,6 +1416,7 @@ void MainWindow::createRecorderControls(QWidget *pane, const QUuid &id)
     state->addWidget(samples, 1);
     state->addWidget(follow);
     layout->addLayout(state);
+
     auto *fit = new QPushButton("显示全部数据", section);
     fit->setObjectName("fitRecording");
     fit->setToolTip("显示当前全部记录并暂停跟随。");
@@ -1334,25 +1439,33 @@ void MainWindow::createRecorderControls(QWidget *pane, const QUuid &id)
     viewActions->addWidget(clear);
     layout->addLayout(viewActions);
 
-    auto *actions = new QHBoxLayout;
-    auto *csv = new QPushButton("导出 CSV", section);
-    auto *png = new QPushButton("导出当前视图", section);
-    csv->setObjectName("exportRecordingCsv");
-    png->setObjectName("exportRecordingPng");
-    png->setToolTip("将当前视图保存为高分辨率 PNG");
-    connect(csv, &QPushButton::clicked, this, [this, id] { exportRecording(id, false); });
-    connect(png, &QPushButton::clicked, this, [this, id] { exportRecording(id, true); });
-    actions->addWidget(csv);
-    actions->addWidget(png);
-    layout->addLayout(actions);
+    auto *saveCsv = new QPushButton(csvPath.isEmpty() && !linkedDestination ? "保存 CSV…" : "保存 CSV", section);
+    saveCsv->setObjectName("saveRecordingCsv");
+    saveCsv->setToolTip(linkedDestination && csvPath.isEmpty() ? "先在相连的文件模块上绑定路径"
+        : csvPath.isEmpty() ? "选择文件保存当前记录"
+        : QString("保存到此 CSV 文件\n%1").arg(QDir::toNativeSeparators(csvPath)));
+    connect(saveCsv, &QPushButton::clicked, this, [this, id] { saveRecordingCsv(id, false); });
+    auto *more = new QPushButton("更多", section);
+    more->setObjectName("recordingFileActions");
+    more->setToolTip("更多文件操作");
+    more->setAccessibleName(more->toolTip());
+    auto *fileActions = new QMenu(more);
+    fileActions->addAction("另存为 CSV…", this, [this, id] { saveRecordingCsv(id, true); });
+    fileActions->addAction("导出视图为 PNG…", this, [this, id] { exportRecordingImage(id); });
+    more->setMenu(fileActions);
+    auto *csvActions = new QHBoxLayout;
+    csvActions->addWidget(saveCsv, 1);
+    csvActions->addWidget(more);
+    layout->addLayout(csvActions);
     layout->addWidget(wrappedLabel("轴区滚轮缩放，Shift + 滚轮或左键拖动平移。图内悬停可查看附近样本。", section));
 
-    const auto update = [samples, fit, clear, csv, png](qint64 count) {
+    const bool destinationAvailable = !linkedDestination || !csvPath.isEmpty();
+    const auto update = [samples, fit, clear, saveCsv, more, destinationAvailable](qint64 count) {
         samples->setText(QString("已记录 %1 个样本").arg(QLocale().toString(count)));
         fit->setEnabled(count > 0);
         clear->setEnabled(count > 0);
-        csv->setEnabled(count > 0);
-        png->setEnabled(count > 0);
+        saveCsv->setEnabled(count > 0 && destinationAvailable);
+        more->setEnabled(count > 0);
     };
     update(canvas->recordingSampleCount(id));
     connect(canvas, &Canvas::recordingUpdated, section, [id, update](const QUuid &node, qint64 count) {
@@ -1362,32 +1475,50 @@ void MainWindow::createRecorderControls(QWidget *pane, const QUuid &id)
     inspectorLayout->addWidget(section);
 }
 
-void MainWindow::exportRecording(const QUuid &id, bool image)
+bool MainWindow::hasRecordingFileDestination(const QUuid &id) const
 {
-    QString directory = recordingExportDirectory;
-    if (!QFileInfo(directory).isDir())
-        directory = QStandardPaths::writableLocation(image ? QStandardPaths::PicturesLocation : QStandardPaths::DocumentsLocation);
-    if (!QFileInfo(directory).isDir())
-        directory = QDir::homePath();
+    const auto &edges = graph.connections();
+    const Endpoint output{id, fileDestinationPort};
+    return std::any_of(edges.cbegin(), edges.cend(), [&](const Connection &edge) { return edge.from == output; });
+}
 
-    const QString caption = image ? "导出当前波形视图" : "导出全部波形数据";
-    QString path;
-#ifdef Q_OS_WIN
-    QString dialogError;
-    path = chooseWindowsExportFile(this, directory, caption, image, dialogError);
-    if (!dialogError.isEmpty())
-        QMessageBox::warning(this, "无法导出波形", dialogError);
-#else
-    const QString suffix = image ? "png" : "csv";
-    QFileDialog dialog(this, caption, directory, image ? "PNG 图像 (*.png)" : "CSV 文件 (*.csv)");
-    dialog.setAcceptMode(QFileDialog::AcceptSave);
-    dialog.setDefaultSuffix(suffix);
-    dialog.selectFile("waveform." + suffix);
-    if (dialog.exec())
-        path = dialog.selectedFiles().value(0);
-#endif
-    if (path.isEmpty())
+void MainWindow::saveRecordingCsv(const QUuid &id, bool saveAs)
+{
+    commitInspectorEdits();
+    const Node *node = graph.node(id);
+    if (!node || !moduleDefinition(node->type)->recordsWaveform || canvas->recordingSampleCount(id) == 0)
         return;
+    const bool linkedDestination = !saveAs && hasRecordingFileDestination(id);
+    QString path = saveAs ? QString()
+        : linkedDestination ? recordingFileDestinations.value(id) : node->parameters.value("csvPath").toString();
+    if (linkedDestination && path.isEmpty()) {
+        statusBar()->showMessage("请先在相连的文件模块上绑定 CSV 导出路径。", 4500);
+        return;
+    }
+    if (path.isEmpty()) {
+        QString directory = node->parameters.value("csvPath").toString();
+        directory = directory.isEmpty() ? recordingExportDirectory : QFileInfo(directory).absolutePath();
+        if (!QFileInfo(directory).isDir())
+            directory = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        if (!QFileInfo(directory).isDir())
+            directory = QDir::homePath();
+        const QString caption = saveAs ? "另存波形 CSV" : "保存波形 CSV";
+#ifdef Q_OS_WIN
+        QString dialogError;
+        path = chooseWindowsExportFile(this, directory, caption, false, dialogError);
+        if (!dialogError.isEmpty())
+            QMessageBox::warning(this, "无法保存波形", dialogError);
+#else
+        QFileDialog dialog(this, caption, directory, csvFilter);
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        dialog.setDefaultSuffix("csv");
+        dialog.selectFile("waveform.csv");
+        if (dialog.exec())
+            path = dialog.selectedFiles().value(0);
+#endif
+        if (path.isEmpty())
+            return;
+    }
     const QFileInfo target(path);
     recordingExportDirectory = target.absolutePath();
     QString destination = QDir::cleanPath(target.absoluteFilePath());
@@ -1395,38 +1526,70 @@ void MainWindow::exportRecording(const QUuid &id, bool image)
     destination = destination.toCaseFolded();
 #endif
     if (activeCsvDestinations.contains(destination)) {
-        statusBar()->showMessage("此文件正在导出，请选择其他文件。", 4500);
+        statusBar()->showMessage("此文件正在保存，请选择其他文件。", 4500);
         return;
     }
     const auto reportError = [this, path](const QString &error) {
-        QMessageBox message(QMessageBox::Warning, "无法导出波形", {}, QMessageBox::Ok, this);
+        QMessageBox message(QMessageBox::Warning, "无法保存波形", {}, QMessageBox::Ok, this);
         message.setTextFormat(Qt::PlainText);
         message.setText(QString("无法保存文件 %1\n\n%2").arg(QDir::toNativeSeparators(path), error));
         message.exec();
     };
-    if (!image) {
-        struct ExportResult { bool success = false; QString error; };
-        const auto result = std::make_shared<ExportResult>();
-        auto *worker = QThread::create([snapshot = canvas->recordingCsv(id), path, result] {
-            result->success = snapshot.save(path, result->error);
-        });
-        activeCsvDestinations.insert(destination);
-        worker->setParent(this);
-        connect(worker, &QThread::finished, this, [this, result, destination, reportError] {
-            activeCsvDestinations.remove(destination);
-            if (result->success)
-                statusBar()->showMessage("全部采样数据已导出", 4500);
-            else
-                reportError(result->error);
-        });
-        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-        worker->start();
-        statusBar()->showMessage("正在导出波形数据…");
+    struct SaveResult { bool success = false; QString error; };
+    const auto result = std::make_shared<SaveResult>();
+    auto *worker = QThread::create([snapshot = canvas->recordingCsv(id), path, result] {
+        result->success = snapshot.save(path, result->error);
+    });
+    activeCsvDestinations.insert(destination);
+    worker->setParent(this);
+    connect(worker, &QThread::finished, this, [this, result, destination, id, path, target, reportError, linkedDestination] {
+        activeCsvDestinations.remove(destination);
+        if (!result->success) {
+            reportError(result->error);
+            return;
+        }
+        if (const Node *current = graph.node(id); !linkedDestination && current && current->parameters.value("csvPath").toString() != path)
+            setParameter(id, "csvPath", path);
+        if (id == inspectedNode)
+            refreshInspector();
+        statusBar()->showMessage(QString("已保存至 %1").arg(target.fileName()), 4500);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+    statusBar()->showMessage("正在保存波形数据…");
+}
+
+void MainWindow::exportRecordingImage(const QUuid &id)
+{
+    QString directory = recordingExportDirectory;
+    if (!QFileInfo(directory).isDir())
+        directory = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (!QFileInfo(directory).isDir())
+        directory = QDir::homePath();
+    QString path;
+#ifdef Q_OS_WIN
+    QString dialogError;
+    path = chooseWindowsExportFile(this, directory, "导出当前波形视图", true, dialogError);
+    if (!dialogError.isEmpty())
+        QMessageBox::warning(this, "无法导出波形", dialogError);
+#else
+    QFileDialog dialog(this, "导出当前波形视图", directory, "PNG 图像 (*.png)");
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setDefaultSuffix("png");
+    dialog.selectFile("waveform.png");
+    if (dialog.exec())
+        path = dialog.selectedFiles().value(0);
+#endif
+    if (path.isEmpty())
         return;
-    }
+    const QFileInfo target(path);
+    recordingExportDirectory = target.absolutePath();
     QString error;
     if (!canvas->exportRecordingImage(id, path, error)) {
-        reportError(error);
+        QMessageBox message(QMessageBox::Warning, "无法导出波形", {}, QMessageBox::Ok, this);
+        message.setTextFormat(Qt::PlainText);
+        message.setText(QString("无法保存文件 %1\n\n%2").arg(QDir::toNativeSeparators(path), error));
+        message.exec();
         return;
     }
     statusBar()->showMessage("当前波形视图已导出", 4500);
@@ -1456,6 +1619,10 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
     const Node &node = *graph.node(id);
     runner.updateParameters(node);
     canvas->updateNodeSettings(node, removed);
+    if (inspectedNode == id && node.type == fileModuleType && parameter == filePathParameter) {
+        if (auto *path = inspectorDock->findChild<QLineEdit *>("filePath"))
+            path->setText(QDir::toNativeSeparators(value.toString()));
+    }
     if (inspectedNode == id && node.type == colorPickerType && parameter == colorInputFormat) {
         const QString format = node.parameters.value(colorInputFormat).toString();
         if (auto *combo = inspectorDock->findChild<QComboBox *>(colorInputFormat)) {
@@ -1522,6 +1689,7 @@ void MainWindow::showFailure(const QUuid &id, const QString &message)
 void MainWindow::setProject(Graph next, const QString &path)
 {
     runner.reset();
+    recordingFileDestinations.clear();
     serialHistory.clear();
     serialDrafts.clear();
     textTemplateDrafts.clear();
@@ -1552,9 +1720,76 @@ void MainWindow::openProject(const QString &path)
         return;
     }
     if (confirmReplace()) {
-        setProject(std::move(opened), path);
+        setProject(std::move(opened), QFileInfo(path).absoluteFilePath());
         statusBar()->showMessage("工程已打开", 3200);
     }
+}
+
+void MainWindow::importProject()
+{
+    const QString path = QFileDialog::getOpenFileName(this, "导入工程", projectPath, projectFilter);
+    if (path.isEmpty())
+        return;
+    Graph imported;
+    QString error;
+    if (!Graph::load(path, imported, error)) {
+        QMessageBox::warning(this, "无法导入工程", error);
+        return;
+    }
+    if (imported.nodes().isEmpty()) {
+        statusBar()->showMessage("工程中没有可导入的模块。", 4500);
+        return;
+    }
+    const auto topLeftOf = [](const Graph &source) {
+        QPointF topLeft;
+        bool first = true;
+        for (const Node &node : source.nodes()) {
+            if (first) {
+                topLeft = node.position;
+                first = false;
+            } else {
+                topLeft.setX(std::min(topLeft.x(), node.position.x()));
+                topLeft.setY(std::min(topLeft.y(), node.position.y()));
+            }
+        }
+        return topLeft;
+    };
+    const bool wasEmpty = graph.nodes().isEmpty();
+    QPointF target = topLeftOf(imported);
+    if (!wasEmpty) {
+        const QRectF bounds = canvas->contentBounds();
+        target.setX(bounds.right() + 120);
+        target.setY(bounds.top());
+    }
+    QList<QUuid> added;
+    if (!graph.insertGraph(imported, target, &added, error)) {
+        QMessageBox::warning(this, "无法导入工程", error);
+        return;
+    }
+    canvas->addInsertedNodes(added);
+    if (wasEmpty)
+        canvas->fitGraph();
+    markModified();
+    statusBar()->showMessage(QString("已导入 %1 个模块").arg(added.size()), 4500);
+}
+
+void MainWindow::restoreLastProject()
+{
+    if (QCoreApplication::arguments().size() > 1)
+        return;
+    const QString path = QSettings().value(lastProjectSetting).toString();
+    if (path.isEmpty() || !QFileInfo(path).isFile())
+        return;
+    if (modified || !projectPath.isEmpty())
+        return;
+    Graph opened;
+    QString error;
+    if (!Graph::load(path, opened, error)) {
+        statusBar()->showMessage(QString("无法打开上次的工程：%1").arg(error), 8500);
+        return;
+    }
+    setProject(std::move(opened), path);
+    statusBar()->showMessage("已打开上次的工程", 3200);
 }
 
 bool MainWindow::saveProject(bool saveAs)
@@ -1574,7 +1809,7 @@ bool MainWindow::saveProject(bool saveAs)
         QMessageBox::warning(this, "无法保存工程", error);
         return false;
     }
-    projectPath = path;
+    projectPath = QFileInfo(path).absoluteFilePath();
     modified = false;
     updateTitle();
     statusBar()->showMessage("工程已保存", 3200);
@@ -1673,6 +1908,10 @@ void MainWindow::closeEvent(QCloseEvent *event)
 #endif
         settings.setValue(windowMaximizedSetting, maximized);
         settings.setValue(windowLayoutSetting, saveState());
+        if (projectPath.isEmpty())
+            settings.remove(lastProjectSetting);
+        else
+            settings.setValue(lastProjectSetting, QFileInfo(projectPath).absoluteFilePath());
         settings.sync();
         runner.reset();
         event->accept();

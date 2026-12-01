@@ -265,6 +265,12 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
         p.drawLine(QPointF(5, 7), QPointF(13, 7));
         p.drawLine(QPointF(5, 11), QPointF(10, 11));
         break;
+    case WorkspaceIcon::File:
+        polyline({{4, 2}, {10, 2}, {14, 6}, {14, 16}, {4, 16}, {4, 2}});
+        polyline({{10, 2}, {10, 6}, {14, 6}});
+        p.drawLine(QPointF(6.5, 10), QPointF(11.5, 10));
+        p.drawLine(QPointF(6.5, 13), QPointF(11.5, 13));
+        break;
     }
 }
 }

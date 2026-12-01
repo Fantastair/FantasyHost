@@ -1,5 +1,6 @@
 #include "modules.h"
 #include "colorpicker.h"
+#include "filemodule.h"
 #include "imageviewer.h"
 #include "openmv.h"
 
@@ -112,7 +113,7 @@ private:
     qint64 tx = 0;
 };
 
-class ScopeInput final : public Module {
+class ScopeInput : public Module {
 public:
     explicit ScopeInput(ModuleCallbacks callbacks) : Module(std::move(callbacks)) {}
 
@@ -278,6 +279,34 @@ private:
     bool reportedData = false;
 };
 
+class WaveformRecorderInput final : public ScopeInput {
+public:
+    using ScopeInput::ScopeInput;
+
+    void receive(const QString &port, const Packet &packet) override
+    {
+        if (const auto *reference = std::get_if<FileReference>(&packet)) {
+            if (channelPortIndex(port) >= 0)
+                io.recordingFileSource(reference->path);
+            return;
+        }
+        ScopeInput::receive(port, packet);
+    }
+
+    void resetInput(const QString &port) override
+    {
+        if (channelPortIndex(port) >= 0)
+            io.recordingFileSource({});
+        ScopeInput::resetInput(port);
+    }
+
+    void setFileDestination(const QString &port, const std::optional<FileReference> &reference) override
+    {
+        if (port == fileDestinationPort)
+            io.recordingFileDestination(reference ? reference->path : QString());
+    }
+};
+
 class ControlConsole final : public Module {
 public:
     explicit ControlConsole(ModuleCallbacks callbacks) : Module(std::move(callbacks)) {}
@@ -341,7 +370,7 @@ ParameterDefinition number(const QString &id, const QString &label, double initi
 
 QList<PortDefinition> recorderOutputs(const QJsonObject &parameters)
 {
-    QList<PortDefinition> outputs;
+    QList<PortDefinition> outputs{{fileDestinationPort, "CSV 导出", DataType::FileWrite}};
     const auto mode = parameters.value("viewportOutput");
     if (mode == "on" || mode == "both")
         outputs.append({waveformViewportPort, "视口波形", DataType::Waveform});
@@ -350,6 +379,14 @@ QList<PortDefinition> recorderOutputs(const QJsonObject &parameters)
             outputs.append({channelPortId(channel), QString("CH%1").arg(channel + 1), DataType::WaveformChannel});
     }
     return outputs;
+}
+
+QList<PortDefinition> recorderInputs(const QJsonObject &parameters)
+{
+    auto inputs = scopeInputs(parameters);
+    for (auto &input : inputs)
+        input.acceptsFile = true;
+    return inputs;
 }
 
 QList<ParameterDefinition> waveformInputParameters()
@@ -447,6 +484,7 @@ const QList<ModuleDefinition> &moduleDefinitions()
         }, &create<SerialTransceiver>, nullptr, false, true},
         openMvDefinition(),
         imageViewerDefinition(),
+        fileDefinition(),
         {"scope", "示波器", "从串口字节流解码样本，并实时显示多通道波形。", {}, {}, waveformInputParameters() + QList<ParameterDefinition>{
             number("timeBase", "时基 (ms/格)", 10, 0.001, 10000, 3, true),
             choice("verticalMode", "垂直范围", "auto", {{"auto", "自动缩放"}, {"manual", "手动"}}, true),
@@ -461,10 +499,12 @@ const QList<ModuleDefinition> &moduleDefinitions()
             choice("viewLayout", "显示布局", "overlay", {{"overlay", "叠加通道"}, {"separate", "分离通道"}}, true),
             choice("viewportOutput", "视口输出", "on", {{"off", "关闭"}, {"on", "合并多通道"},
                 {"channels", "逐通道输出"}, {"both", "合并与逐通道"}}, true, true),
+            {"csvPath", "CSV 文件", ParameterKind::Path, QString(), 0, 4096, 0, false, false, {}},
         },
-         &create<ScopeInput>, &scopeInputs, false, false, false, true, &recorderOutputs},
+         &create<WaveformRecorderInput>, &recorderInputs, false, false, false, true, &recorderOutputs},
         filterDefinition(),
         spectrumDefinition(),
+        formattedTextDefinition(),
         textDisplayDefinition(),
     };
     return definitions;
@@ -520,6 +560,8 @@ bool acceptsParameter(const ParameterDefinition &parameter, const QJsonValue &va
     }
     if (parameter.kind == ParameterKind::SerialPort)
         return value.isString();
+    if (parameter.kind == ParameterKind::Path)
+        return value.isString() && value.toString().size() <= parameter.maximum;
     if (parameter.kind == ParameterKind::TextTemplate)
         return value.isString() && value.toString().size() <= parameter.maximum;
     if (!value.isDouble())

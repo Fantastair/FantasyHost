@@ -36,6 +36,8 @@ Q_SIGNALS:
     void textReceived(const QUuid &id, const QString &text);
     void spectrumReceived(const QUuid &id, const SpectrumFrame &frame);
     void imageReceived(const QUuid &id, const QImage &image);
+    void recordingFileSourceChanged(const QUuid &id, const QString &path);
+    void recordingFileDestinationChanged(const QUuid &id, const QString &path);
     void waveformRequested(const QUuid &id);
     void controlStateChanged(const QUuid &id, ControlState state);
     void statusChanged(const QUuid &id, const QString &status);
@@ -56,6 +58,7 @@ private:
     };
 
     void add(const Node &node);
+    void updateFileDestination(const Connection &edge, bool connected);
     void publish(const QUuid &id, const QString &output, const Packet &packet);
     void deliverPending();
     void resetInput(const Endpoint &target);
@@ -66,6 +69,7 @@ private:
     std::map<QUuid, Entry> modules;
     QMap<QUuid, Connection> connections;
     QMultiHash<QUuid, Connection> routes;
+    QMap<QUuid, Connection> fileWriters;
     QMap<QUuid, QString> statuses;
     QQueue<Delivery> pending;
     quint64 nextSession = 0;

@@ -2,8 +2,8 @@
 
 #include "scope.h"
 
+#include <QFile>
 #include <QRectF>
-#include <QTemporaryFile>
 #include <functional>
 #include <memory>
 
@@ -46,6 +46,34 @@ struct WaveformFrame {
     bool hasSamples = false;
 };
 
+struct WaveformSamplePoint {
+    double time;
+    double value;
+};
+
+struct WaveformBlock {
+    qint64 offset = 0;
+    int count = 0;
+    double firstTime = 0;
+    double lastTime = 0;
+    WaveformSamplePoint minimum{};
+    WaveformSamplePoint maximum{};
+};
+
+inline constexpr int waveformBlockSize = 256;
+
+// Owns a temporary sample file and removes it once the recording and every
+// waveform viewport or CSV snapshot that references it are gone.
+struct WaveformStorage {
+    explicit WaveformStorage(QString filePath) : path(std::move(filePath)) {}
+    ~WaveformStorage();
+    WaveformStorage(const WaveformStorage &) = delete;
+    WaveformStorage &operator=(const WaveformStorage &) = delete;
+    QString path;
+};
+using WaveformStoragePtr = std::shared_ptr<WaveformStorage>;
+
+class WaveformCsvImport;
 class WaveformCsvSnapshot;
 class WaveformViewport;
 
@@ -60,32 +88,57 @@ public:
     QList<QPointF> trace(int channel, WaveformRange time, int columns) const;
     WaveformCsvSnapshot csvSnapshot() const;
     std::shared_ptr<const WaveformViewport> viewport(WaveformView view, int channels) const;
+    static std::unique_ptr<WaveformRecording> fromCsv(std::shared_ptr<WaveformCsvImport> data);
 
 private:
     friend class WaveformCsvSnapshot;
     friend class WaveformViewport;
-    static constexpr int blockSize = 256;
-    struct Sample { double time; double value; };
-    struct Block {
-        qint64 offset;
-        int count;
-        double firstTime;
-        double lastTime;
-        Sample minimum;
-        Sample maximum;
-    };
     struct Series {
-        std::shared_ptr<QTemporaryFile> file;
-        QList<Block> blocks;
+        WaveformStoragePtr storage;
+        std::unique_ptr<QFile> writer;
+        mutable std::unique_ptr<QFile> reader;
+        QList<WaveformBlock> blocks;
         qint64 samples = 0;
         double nextTime = 0;
         double minimum = 0;
         double maximum = 0;
     };
 
-    QByteArray readBlock(const Series &series, const Block &block) const;
+    bool writePoints(int channel, const QList<WaveformSamplePoint> &points, double step, QString &error);
+    QByteArray readBlock(const Series &series, const WaveformBlock &block) const;
     qint64 sampleBoundary(const Series &series, double time, bool afterEqual) const;
     std::array<Series, maxScopeChannels> tracks;
+};
+
+// A CSV file parsed on a worker thread. The temporary sample files stay alive
+// until WaveformRecording::fromCsv adopts them.
+class WaveformCsvImport {
+public:
+    ~WaveformCsvImport();
+    WaveformCsvImport() = default;
+    WaveformCsvImport(const WaveformCsvImport &) = delete;
+    WaveformCsvImport &operator=(const WaveformCsvImport &) = delete;
+
+    bool load(const QString &path, int sampleRate, QString &error);
+    qint64 sampleCount() const;
+    int channelCount() const;
+
+private:
+    friend class WaveformRecording;
+    struct Channel {
+        QString path;
+        qint64 samples = 0;
+        double nextTime = 0;
+        double minimum = 0;
+        double maximum = 0;
+        QList<WaveformBlock> blocks;
+    };
+
+    bool append(int channel, const QList<WaveformSamplePoint> &points, QString &error);
+
+    std::array<Channel, maxScopeChannels> tracks;
+    std::array<std::unique_ptr<QFile>, maxScopeChannels> writers;
+    bool adopted[maxScopeChannels] = {};
 };
 
 // A stable time slice of the original samples. Consumers can read each channel in chunks.
@@ -106,7 +159,7 @@ public:
 private:
     friend class WaveformRecording;
     struct Channel {
-        std::shared_ptr<QTemporaryFile> storage;
+        WaveformStoragePtr storage;
         QString path;
         qint64 first = 0;
         qint64 count = 0;
@@ -125,7 +178,7 @@ public:
 private:
     friend class WaveformRecording;
     struct Channel {
-        std::shared_ptr<QTemporaryFile> storage;
+        WaveformStoragePtr storage;
         QString path;
         qint64 samples = 0;
     };
