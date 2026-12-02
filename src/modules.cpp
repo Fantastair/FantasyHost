@@ -461,10 +461,16 @@ QString controlStateLabel(ControlState state)
     return {};
 }
 
-const QList<ModuleDefinition> &moduleDefinitions()
+namespace {
+struct ModuleRegistry {
+    QList<ModuleDefinition> definitions;
+    bool inUse = false;
+};
+
+ModuleRegistry &moduleRegistry()
 {
     static const QList<ParameterChoice> serialFormats{{"text", "文本 (UTF-8)"}, {"hex", "HEX（二进制）"}};
-    static const QList<ModuleDefinition> definitions{
+    static ModuleRegistry registry{{
         {"control", "启停控制台", "通过连线向模块发送采集控制信号。", {}, {{controlPort, "控制", DataType::Control}}, {
             choice("controlMode", "控制模式", "basic", {{"basic", "启动 / 停止"},
                 {"extended", "启动 / 暂停 / 继续 / 停止"}}, true),
@@ -506,7 +512,41 @@ const QList<ModuleDefinition> &moduleDefinitions()
         spectrumDefinition(),
         formattedTextDefinition(),
         textDisplayDefinition(),
-    };
+    }};
+    return registry;
+}
+}
+
+bool registerModule(ModuleDefinition definition, QString &error)
+{
+    auto &registry = moduleRegistry();
+    if (registry.inUse) {
+        error = QString("模块 %1 必须在使用模块库之前注册。").arg(definition.id);
+        return false;
+    }
+    if (definition.id.trimmed().isEmpty() || definition.name.trimmed().isEmpty() || !definition.create) {
+        error = QString("模块 %1 必须提供非空标识、名称和工厂函数。").arg(definition.id);
+        return false;
+    }
+    for (const ModuleDefinition &existing : std::as_const(registry.definitions)) {
+        if (existing.id == definition.id) {
+            error = QString("模块标识 %1 已注册。").arg(definition.id);
+            return false;
+        }
+    }
+    registry.definitions.append(std::move(definition));
+    error.clear();
+    return true;
+}
+
+const QList<ModuleDefinition> &moduleDefinitions()
+{
+    // The canvas holds references to these definitions for the lifetime of its cards.
+    static const auto &definitions = []() -> const QList<ModuleDefinition> & {
+        auto &registry = moduleRegistry();
+        registry.inUse = true;
+        return registry.definitions;
+    }();
     return definitions;
 }
 
@@ -517,6 +557,14 @@ const ModuleDefinition *moduleDefinition(const QString &id)
             return &definition;
     }
     return nullptr;
+}
+
+QJsonObject moduleDefaultParameters(const ModuleDefinition &module)
+{
+    QJsonObject parameters;
+    for (const ParameterDefinition &parameter : module.parameters)
+        parameters.insert(parameter.id, parameter.initial);
+    return parameters;
 }
 
 QList<PortDefinition> modulePorts(const ModuleDefinition &module, const QJsonObject &parameters, bool output)

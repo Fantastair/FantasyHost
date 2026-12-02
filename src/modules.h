@@ -110,7 +110,7 @@ struct ModuleDefinition {
     QList<PortDefinition> inputs;
     QList<PortDefinition> outputs;
     QList<ParameterDefinition> parameters;
-    std::unique_ptr<Module> (*create)(ModuleCallbacks);
+    std::unique_ptr<Module> (*create)(ModuleCallbacks) = nullptr;
     QList<PortDefinition> (*dynamicInputs)(const QJsonObject &) = nullptr;
     bool scope = false;
     bool manualOpen = false;
@@ -125,8 +125,11 @@ struct ModuleDefinition {
     bool resizable() const { return scope || recordsWaveform || displaysSpectrum || displaysImage || displaysPlainText; }
 };
 
+// Register on the startup thread before the first module lookup or MainWindow construction.
+bool registerModule(ModuleDefinition definition, QString &error);
 const QList<ModuleDefinition> &moduleDefinitions();
 const ModuleDefinition *moduleDefinition(const QString &id);
+QJsonObject moduleDefaultParameters(const ModuleDefinition &module);
 QList<PortDefinition> modulePorts(const ModuleDefinition &module, const QJsonObject &parameters, bool output);
 std::optional<PortDefinition> portDefinition(const ModuleDefinition &module, const QJsonObject &parameters,
                                              bool output, const QString &id);

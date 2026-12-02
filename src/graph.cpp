@@ -29,14 +29,6 @@ Endpoint readEndpoint(const QJsonValue &value)
     return {QUuid(object.value("node").toString()), object.value("port").toString()};
 }
 
-QJsonObject defaultParameters(const ModuleDefinition &definition)
-{
-    QJsonObject parameters;
-    for (const ParameterDefinition &parameter : definition.parameters)
-        parameters.insert(parameter.id, parameter.initial);
-    return parameters;
-}
-
 void normalizeParameters(const ModuleDefinition &definition, QJsonObject &parameters)
 {
     if (definition.scope && parameters.value("triggerChannel").toInt() > scopeChannels(parameters))
@@ -83,7 +75,7 @@ QUuid Graph::addNode(const QString &type, QPointF position)
     if (!definition)
         return {};
     const QUuid id = QUuid::createUuid();
-    nodes_.insert(id, Node{id, type, position, defaultParameters(*definition), {}});
+    nodes_.insert(id, Node{id, type, position, moduleDefaultParameters(*definition), {}});
     return id;
 }
 
@@ -346,7 +338,7 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
             error = QString("模块 %1 的标识、坐标或参数格式无效。").arg(definition->name);
             return false;
         }
-        QJsonObject parameters = defaultParameters(*definition);
+        QJsonObject parameters = moduleDefaultParameters(*definition);
         QJsonObject values = object.value("parameters").toObject();
         if (type == fileModuleType)
             values.remove("access");

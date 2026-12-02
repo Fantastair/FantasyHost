@@ -98,10 +98,58 @@ Windows 会根据下载文件及发布者的信誉决定是否显示 SmartScreen
 
 将发布证书放在当前用户的个人证书存储中，并将 Windows SDK 的 `signtool.exe` 所在目录加入 `PATH`。在上述 CMake 配置命令末尾加上 `-DFANTASYHOST_SIGNING_CERT_SHA1=<证书指纹>`，再执行构建。每次链接 `FantasyHost.exe` 后都会自动添加 SHA-256 签名和 RFC 3161 时间戳并验证签名，签名失败会中止构建，随后安装步骤复制出的可执行文件同样已签名。也可以通过 `FANTASYHOST_SIGNTOOL` 指定工具的完整路径，通过 `FANTASYHOST_SIGNING_TIMESTAMP_URL` 设置证书服务商的时间戳服务器。
 
+## 在外层应用中扩展模块
+
+把 FantasyHost 保留为独立的源码检出目录。外层 CMake 工程引入该目录，并把自己的启动入口和模块编译到外层应用。
+
+```cmake
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets)
+add_subdirectory(FantasyHost)
+qt_add_executable(MyToolbox WIN32 MACOSX_BUNDLE main.cpp mymodule.cpp)
+target_link_libraries(MyToolbox PRIVATE FantasyHost::Host)
+```
+
+直接构建 FantasyHost 时仍会生成独立应用。通过 `add_subdirectory` 引入时默认只构建底座库，可用 `FANTASYHOST_BUILD_APP=ON` 同时构建独立应用。外层应用可用自己的 Qt 部署配置打包。
+
+模块实现继承 `Module` 并提供 `ModuleDefinition`，在定义中填入端口、参数和返回模块实例的工厂。模块 ID 会写入工程文件，建议使用 `mytoolbox.module` 形式的稳定标识。外层启动入口在首次访问模块库之前注册所有模块，再创建窗口。
+
+```cpp
+#include "modules.h"
+#include "window.h"
+#include "mymodule.h" // Declares myModuleDefinition().
+
+#include <QApplication>
+#include <QDebug>
+
+int main(int argc, char *argv[])
+{
+    QApplication app(argc, argv);
+    app.setOrganizationName("MyToolbox");
+    app.setApplicationName("MyToolbox");
+
+    QString error;
+    if (!registerModule(myModuleDefinition(), error)) {
+        qCritical().noquote() << error;
+        return 1;
+    }
+    MainWindow window;
+    if (app.arguments().size() == 2)
+        window.openProject(app.arguments().at(1));
+    window.show();
+    return app.exec();
+}
+```
+
+注册后，模块会出现在模块库和画布的添加菜单，与内置模块共用参数编辑、端口类型校验、数据传递和工程保存。读取文件路径用 `FileRead` 输入和 `receive`，写入目标用 `FileWrite` 输出和 `setFileDestination`。开启 `manualOpen` 时，模块通过参数面板启动和停止，可用 `closedStatus` 配置停止提示。
+
+端口随参数变化时，用 `dynamicInputs` 或 `dynamicOutputs` 声明端口，并将对应参数标记为 `affectsPorts`。新接线时需要重放的值可由模块通过 `currentOutput` 提供。
+
+注册限于启动阶段，重复的模块 ID 会被拒绝。首次枚举或查询模块后，模块定义固定，供画布卡片持续引用。缺少所需模块时，打开工程会报告对应的模块 ID。更新底座后重新构建外层应用即可使用新的底座版本。
+
 ## 源码结构
 
 - `graph` 管理节点、端口连接约束和工程格式。
-- `modules` 定义端口与参数并注册模块实现。新增模块时在这里添加定义和工厂，界面会根据定义展示端口和参数。
+- `modules` 定义端口、参数和模块接口，并提供内置模块和外部模块共用的注册表。
 - `filemodule` 定义路径绑定。读取模块通过 `DataType::FileRead` 输入接收 `FileReference`，写入模块通过 `DataType::FileWrite` 输出和 `setFileDestination` 接收目标路径及绑定解除通知。
 - `runner` 管理模块的独立状态、参数同步和数据传递。
 - `scope` 管理各通道的采样缓存、显示时间窗和触发。

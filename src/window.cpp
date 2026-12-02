@@ -946,13 +946,14 @@ void MainWindow::refreshInspector()
         textDisplayPreview->setReadOnly(true);
         textDisplayPreview->setMinimumHeight(180);
         inspectorLayout->addWidget(textDisplayPreview, 1);
-        return;
+        if (definition.id == textDisplayType)
+            return;
     }
     if (definition.scope)
         createScopeControls(pane, id);
     else if (definition.recordsWaveform)
         createRecorderControls(pane, id);
-    else if (definition.id == "serial")
+    if (definition.id == "serial")
         createSerialControls(pane, *node);
     else if (definition.id == "openmv") {
         const bool cameraOpen = runner.isOpen(id);
@@ -974,6 +975,10 @@ void MainWindow::refreshInspector()
             });
             inspectorLayout->addWidget(apply);
         }
+    } else if (definition.manualOpen) {
+        auto *toggle = new QPushButton(runner.isOpen(id) ? "停止模块" : "启动模块", pane);
+        connect(toggle, &QPushButton::clicked, this, [this, id] { toggleDevice(id); });
+        inspectorLayout->addWidget(toggle);
     }
 
     const bool camera = definition.id == "openmv";
@@ -991,10 +996,10 @@ void MainWindow::refreshInspector()
     else
         delete mainFormPane;
     for (const ParameterDefinition &parameter : definition.parameters) {
-        if (parameter.kind == ParameterKind::Path)
+        if (definition.recordsWaveform && parameter.id == "csvPath")
             continue;
         const bool stream = definition.id == "filter" && node->parameters.value("processType").toString() == "stream";
-        if ((definition.displaysSpectrum || (definition.id == "filter" && !stream)) && parameter.id == "channels"
+        if ((definition.id == "spectrum" || (definition.id == "filter" && !stream)) && parameter.id == "channels"
             && node->parameters.value("inputLayout") != "ports")
             continue;
         if (definition.id == "filter") {
@@ -1053,7 +1058,7 @@ void MainWindow::refreshInspector()
             form->addRow(new QLabel(parameter.label, formPane));
             form->addRow(editor);
             continue;
-        } else if (parameter.id == "baud") {
+        } else if (definition.id == "serial" && parameter.id == "baud") {
             auto *baud = new WorkspaceComboBox(formPane);
             baud->setEditable(true);
             baud->setInsertPolicy(QComboBox::NoInsert);
@@ -1104,10 +1109,22 @@ void MainWindow::refreshInspector()
             });
             editor = button;
         } else if (parameter.kind == ParameterKind::Number) {
-            const double maximum = parameter.id == "triggerChannel" ? scopeChannels(node->parameters) : parameter.maximum;
+            const double maximum = definition.scope && parameter.id == "triggerChannel"
+                ? scopeChannels(node->parameters) : parameter.maximum;
             auto *number = new NumberEditor(parameter, maximum, current.toDouble(), formPane);
             connect(number->spin, &QDoubleSpinBox::valueChanged, this, [this, id, key = parameter.id](double value) { setParameter(id, key, value); });
             editor = number;
+        } else if (parameter.kind == ParameterKind::Path) {
+            auto *line = new QLineEdit(current.toString(), formPane);
+            connect(line, &QLineEdit::editingFinished, this, [this, id, parameter, line] {
+                if (const Node *node = graph.node(id)) {
+                    if (acceptsParameter(parameter, line->text()))
+                        setParameter(id, parameter.id, line->text());
+                    else
+                        line->setText(node->parameters.value(parameter.id).toString());
+                }
+            });
+            editor = line;
         } else if (parameter.kind == ParameterKind::SerialPort) {
             auto *row = new QWidget(formPane);
             auto *layout = new QHBoxLayout(row);
@@ -1632,7 +1649,7 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
         if (auto *line = inspectorDock->findChild<QLineEdit *>(colorPort))
             line->setText(canvas->colorPickerText(id, format));
     }
-    if (parameter == "channels" && inspectedNode == id) {
+    if (parameter == "channels" && inspectedNode == id && moduleDefinition(node.type)->scope) {
         if (auto *trigger = inspectorLayout->parentWidget()->findChild<QDoubleSpinBox *>("triggerChannel")) {
             const QSignalBlocker hold(trigger);
             trigger->setMaximum(scopeChannels(node.parameters));
@@ -1840,11 +1857,12 @@ void MainWindow::markModified()
 void MainWindow::updateTitle()
 {
     const QString name = projectPath.isEmpty() ? QString("未命名工程") : QFileInfo(projectPath).completeBaseName();
-    setWindowTitle(QString("%1[*]  |  FantasyHost").arg(name));
+    const QString appName = QApplication::applicationDisplayName();
+    setWindowTitle(QString("%1[*]  |  %2").arg(name, appName));
     setWindowModified(modified);
 #ifdef Q_OS_WIN
     if (workspaceTitle)
-        workspaceTitle->setText(name + (modified ? " *" : "") + "  ·  FantasyHost");
+        workspaceTitle->setText(name + (modified ? " *" : "") + "  ·  " + appName);
 #endif
 }
 

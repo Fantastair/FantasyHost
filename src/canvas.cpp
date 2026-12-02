@@ -1535,7 +1535,7 @@ void Canvas::addModule(const QString &type)
     const auto *definition = moduleDefinition(type);
     if (!definition)
         return;
-    const QSizeF size = cardSize(*definition, {});
+    const QSizeF size = cardSize(*definition, moduleDefaultParameters(*definition));
     QPointF position = mapToScene(viewport()->rect().center()) - QPointF(size.width() / 2, size.height() / 2);
     const int direction = position.y() >= 0 ? -1 : 1;
     while (std::any_of(nodes.cbegin(), nodes.cend(), [position, size](const NodeItem *node) {
