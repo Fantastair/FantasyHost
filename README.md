@@ -146,6 +146,148 @@ int main(int argc, char *argv[])
 
 注册限于启动阶段，重复的模块 ID 会被拒绝。首次枚举或查询模块后，模块定义固定，供画布卡片持续引用。缺少所需模块时，打开工程会报告对应的模块 ID。更新底座后重新构建外层应用即可使用新的底座版本。
 
+### 从零搭建外层应用（Windows x64）
+
+下面沿用 FantasyBigFish 的搭建方式，以 `MyToolbox` 为例。把示例中的应用名换成自己的项目名即可。准备 Git、CMake 3.21 或更高版本、Ninja，以及安装了 **使用 C++ 的桌面开发** 工作负载的 Visual Studio 2022 或 Build Tools。Qt 安装示例使用 `uv` 提供的 `uvx`。
+
+#### 1. 拉取 FantasyHost 子模块
+
+在外层应用的 Git 仓库根目录执行以下命令。新目录先用 `git init` 创建仓库。
+
+```powershell
+git submodule add https://github.com/Fantastair/FantasyHost.git FantasyHost
+```
+
+提交外层项目时一并提交 `.gitmodules` 和 `FantasyHost` 子模块引用，以固定底座版本。其他开发者克隆外层仓库时可使用 `git clone --recurse-submodules`，也可以在克隆后执行以下命令。
+
+```powershell
+git submodule update --init --recursive
+```
+
+#### 2. 安装独立的 Qt
+
+外层应用需要和编译器匹配的 Qt 6.5 或更高版本，包含 Widgets、Serial Port 和 Concurrent。以下命令将 Qt 6.8.3 MSVC x64 安装到当前用户的 `%LOCALAPPDATA%\MyToolbox\Qt`。
+
+```powershell
+$qtRoot = Join-Path $env:LOCALAPPDATA 'MyToolbox\Qt'
+New-Item -ItemType Directory -Force -Path $qtRoot | Out-Null
+Push-Location $qtRoot
+try {
+    uvx --python 3.12 --from 'aqtinstall==3.3.0' aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir $qtRoot -m qtserialport
+} finally {
+    Pop-Location
+}
+```
+
+#### 3. 创建外层应用
+
+在仓库根目录创建 `main.cpp`，用外层应用自己的名称初始化设置和主窗口。需要添加模块时，按上一节的方式在创建窗口前注册。
+
+```cpp
+#include "window.h"
+
+#include <QApplication>
+
+int main(int argc, char *argv[])
+{
+    QApplication app(argc, argv);
+    app.setOrganizationName(QStringLiteral("MyToolbox"));
+    app.setApplicationName(QStringLiteral("MyToolbox"));
+
+    MainWindow window;
+    if (app.arguments().size() == 2)
+        window.openProject(app.arguments().at(1));
+    window.show();
+    return app.exec();
+}
+```
+
+在同一目录创建 `CMakeLists.txt`，链接底座，并为外层应用配置安装规则。Windows 下可执行文件与 MSVC 运行库放在发布目录根部，Qt 部署脚本会复制 Qt DLL 和插件。
+
+```cmake
+cmake_minimum_required(VERSION 3.21)
+project(MyToolbox LANGUAGES CXX)
+
+if(WIN32)
+    set(CMAKE_INSTALL_BINDIR ".")
+endif()
+include(GNUInstallDirs)
+
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets)
+add_subdirectory(FantasyHost)
+
+qt_add_executable(MyToolbox WIN32 MACOSX_BUNDLE main.cpp)
+target_link_libraries(MyToolbox PRIVATE FantasyHost::Host)
+
+install(TARGETS MyToolbox
+    BUNDLE DESTINATION .
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+
+if(MSVC)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    include(InstallRequiredSystemLibraries)
+    set(qt_compiler_runtime_option NO_COMPILER_RUNTIME)
+endif()
+
+qt_generate_deploy_app_script(
+    TARGET MyToolbox
+    OUTPUT_SCRIPT deploy_script
+    NO_TRANSLATIONS
+    NO_UNSUPPORTED_PLATFORM_ERROR
+    ${qt_compiler_runtime_option}
+)
+install(SCRIPT "${deploy_script}")
+```
+
+#### 4. 配置 CMake 预设
+
+在外层仓库根目录创建 `CMakeUserPresets.json`。Qt 装在其他位置时，把 `CMAKE_PREFIX_PATH` 改为包含 `lib/cmake/Qt6` 的 Qt 套件目录。
+
+```json
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-msvc",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/out",
+        "CMAKE_PREFIX_PATH": "$env{LOCALAPPDATA}/MyToolbox/Qt/6.8.3/msvc2022_64"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-msvc",
+      "configurePreset": "windows-msvc"
+    }
+  ]
+}
+```
+
+将本机预设和生成目录加入外层项目的 `.gitignore`。
+
+```gitignore
+/CMakeUserPresets.json
+/build/
+/out/
+```
+
+#### 5. 编译和生成 `out` 发布目录
+
+从开始菜单打开 **x64 Native Tools Command Prompt for VS 2022**，运行 `powershell` 进入带有 MSVC x64 环境的 PowerShell，再切到外层仓库根目录。
+
+```powershell
+cmake --preset windows-msvc
+cmake --build --preset windows-msvc
+cmake --install build --config Release
+```
+
+构建产物位于 `build`，发布文件位于 `out`。双击 `out/MyToolbox.exe` 启动应用。发布新版本时使用空的 `out`，分发时保留整个目录。
+
 ## 源码结构
 
 - `graph` 管理节点、端口连接约束和工程格式。
