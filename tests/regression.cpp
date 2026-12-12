@@ -5,6 +5,7 @@
 #include <QKeyEvent>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -83,6 +84,47 @@ void testStream()
     check(output["ch1"] == output["ch2"] && output["ch1"].size() == samples.size(), "FIR history lost at packet boundary");
 }
 
+void testFirImpulse()
+{
+    const auto definition = filterDefinition();
+    QByteArray output;
+    ModuleCallbacks callbacks;
+    callbacks.report = [](const QString &) {};
+    callbacks.publish = [&](const QString &, const Packet &packet) { output += std::get<QByteArray>(packet); };
+    auto filter = definition.create(callbacks);
+    auto settings = moduleDefaultParameters(definition);
+    settings["processType"] = "stream";
+    settings["channels"] = 2;
+    settings["filterMode"] = "lowpass";
+    settings["sampleRate"] = 1000;
+    settings["cutoff"] = 100;
+    for (int taps : {31, 127, 511}) {
+        settings["tapCount"] = QString::number(taps);
+        filter->setParameters(settings);
+        output.clear();
+        // Split the impulse across packets, then run beyond the end of the ring.
+        const auto input = floats({1, 0}) + floats({0, 0}).repeated(taps);
+        filter->receive("ch1", input.left(3));
+        filter->receive("ch1", input.mid(3));
+        check(output.size() == input.size(), "FIR frame count changed");
+        const auto sample = [&](int frame, int channel) {
+            const auto bits = qFromLittleEndian<quint32>(output.constData() + (2 * frame + channel) * 4);
+            float value;
+            std::memcpy(&value, &bits, sizeof(value));
+            return value;
+        };
+        double gain = 0;
+        for (int i = 0; i < taps; ++i) {
+            check(sample(i, 0) == sample(taps - 1 - i, 0), "FIR impulse is not symmetric");
+            check(sample(i, 1) == 0, "FIR impulse crossed channels");
+            gain += sample(i, 0);
+        }
+        check(std::abs(gain - 1) < 1e-6 && std::abs(sample(taps / 2, 0) - 0.2) < 0.001,
+              "incorrect FIR gain or delay");
+        check(sample(taps, 0) == 0, "expired impulse remained in FIR history");
+    }
+}
+
 void testScopeInput()
 {
     const auto &definition = *moduleDefinition("scope");
@@ -140,6 +182,7 @@ int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     testStream();
+    testFirImpulse();
     testScopeInput();
     testProjectAndCanvas();
 }

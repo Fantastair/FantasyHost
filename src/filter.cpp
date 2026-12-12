@@ -130,6 +130,16 @@ std::vector<double> kernel(const Settings &settings, double interval)
     return weights;
 }
 
+// The kernel stores the center coefficient and one side of the symmetric FIR.
+double applyKernel(const std::vector<double> &weights, const double *center)
+{
+    double value = weights[0] * *center;
+    const int half = int(weights.size()) - 1;
+    for (int tap = 1; tap <= half; ++tap)
+        value += weights[tap] * (center[-tap] + center[tap]);
+    return value;
+}
+
 double intervalBetween(QPointF left, QPointF right)
 {
     const double interval = right.x() - left.x();
@@ -153,10 +163,7 @@ void filterSegment(const QList<QPointF> &samples, qsizetype start, qsizetype end
         padded[index - start + preRoll] = samples.at(index).y();
     for (qsizetype index = std::max(start, skip); index < end; ++index) {
         const double *center = padded.data() + (index - start + half);
-        double value = weights[0] * *center;
-        for (int tap = 1; tap <= half; ++tap)
-            value += weights[tap] * (center[-tap] + center[tap]);
-        result.append({samples.at(index).x(), value});
+        result.append({samples.at(index).x(), applyKernel(weights, center)});
     }
 }
 
@@ -269,21 +276,14 @@ public:
     void configure(const Settings &settings, double rate)
     {
         secondOrder = settings.secondOrder();
-        taps.clear();
+        tapCount = 0;
         if (secondOrder) {
             const Biquad prototype = Biquad::notch(settings.center, settings.quality, rate);
             for (auto &filter : biquads)
                 filter = prototype;
-        } else if (settings.mode == Mode::Bypass) {
-            taps.assign(1, 1.0);
-        } else {
-            taps.assign(settings.taps, 0.0);
-            const int half = settings.taps / 2;
-            const auto weights = kernel(settings, 1.0 / rate);
-            for (int offset = 0; offset <= half; ++offset) {
-                taps[half + offset] = weights[offset];
-                taps[half - offset] = weights[offset];
-            }
+        } else if (settings.mode != Mode::Bypass) {
+            tapCount = settings.taps;
+            weights = kernel(settings, 1.0 / rate);
         }
         for (int channel = 0; channel < maxScopeChannels; ++channel)
             reset(channel);
@@ -292,7 +292,7 @@ public:
     void reset(int channel)
     {
         biquads[channel].reset();
-        windows[channel].assign(taps.size() * 2, 0.0);
+        windows[channel].assign(tapCount * 2, 0.0);
         heads[channel] = 0;
     }
 
@@ -300,25 +300,23 @@ public:
     {
         if (secondOrder)
             return biquads[channel].push(value);
-        if (taps.size() == 1)
+        if (!tapCount)
             return value;
 
         // Mirror the ring so every dot product reads one contiguous, newest-first span.
         auto &head = heads[channel];
-        head = head == 0 ? taps.size() - 1 : head - 1;
+        head = head == 0 ? tapCount - 1 : head - 1;
         double *window = windows[channel].data() + head;
-        window[0] = window[taps.size()] = value;
-        double sum = 0.0;
-        for (size_t tap = 0; tap < taps.size(); ++tap)
-            sum += taps[tap] * window[tap];
-        return sum;
+        window[0] = window[tapCount] = value;
+        return applyKernel(weights, window + tapCount / 2);
     }
 
 private:
     std::array<Biquad, maxScopeChannels> biquads;
     std::array<std::vector<double>, maxScopeChannels> windows;
-    std::array<size_t, maxScopeChannels> heads{};
-    std::vector<double> taps;
+    std::array<int, maxScopeChannels> heads{};
+    std::vector<double> weights;
+    int tapCount = 0;
     bool secondOrder = false;
 };
 
