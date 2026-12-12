@@ -81,6 +81,16 @@ if(PROJECT_IS_TOP_LEVEL)
         add_executable(FantasyHostTests tests/regression.cpp)
         target_link_libraries(FantasyHostTests PRIVATE FantasyHost::Host)
         add_test(NAME FantasyHostRegression COMMAND FantasyHostTests)
+        if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            # CTest may run outside the shell used to configure the Qt kit.
+            if(MINGW)
+                get_filename_component(mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+                set_property(TEST FantasyHostRegression APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:${mingw_bin}")
+            endif()
+            set_property(TEST FantasyHostRegression APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endif()
     endif()
 endif()
 

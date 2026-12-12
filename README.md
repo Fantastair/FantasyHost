@@ -110,6 +110,19 @@ Windows 安装输出的入口为 `out/bin/FantasyHost.exe`，带 Qt 运行依赖
 
 安装 Qt OpenGL Widgets 后可构建 OpenGL 画布选项。用 `-DFANTASYHOST_OPENGL=OFF` 可构建只含软件绘制的版本。
 
+### Windows 构建与验证
+
+使用 MSVC 时，在 **x64 Native Tools Command Prompt for VS 2022** 中运行 `powershell`，再切到项目根目录。将下方路径替换为本机 Qt 套件目录。使用 MinGW 时选择对应的 Qt 套件，并将配套编译器的 `bin` 目录加入 `PATH`。切换编译器时请使用不同的构建目录。
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="C:/Qt/6.8.3/msvc2022_64" -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix "$PWD/out"
+```
+
+CMake 3.22 及以上会为回归测试单独设置 Qt 和 MinGW 运行库的搜索路径。使用 CMake 3.21 时，运行 `ctest` 前还需将 Qt 套件的 `bin` 目录加入当前终端的 `PATH`。
+
 ### macOS 构建与验证
 
 安装 Xcode 或 Command Line Tools、CMake、Ninja 和 Qt 的 macOS 套件（含 Qt Serial Port）。以 Qt 6.8.3 为例，将路径替换为本机的套件目录。
