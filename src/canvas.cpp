@@ -5,6 +5,7 @@
 #include "scope.h"
 #include "spectrum.h"
 #include "waveform.h"
+#include "webapi.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -1548,6 +1549,10 @@ void Canvas::addModule(const QString &type)
 
 void Canvas::addModuleAt(const QString &type, QPointF position, const QString &filePath)
 {
+    if (type == webApiType && graph.hasWebApi()) {
+        Q_EMIT message("当前工程已有 Web API 模块。");
+        return;
+    }
     const QUuid id = graph.addNode(type, boundedNodePosition(position));
     if (id.isNull())
         return;

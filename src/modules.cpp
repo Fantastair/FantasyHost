@@ -9,6 +9,7 @@
 #include "scope.h"
 #include "spectrum.h"
 #include "textdisplay.h"
+#include "webapi.h"
 
 #include <QSerialPort>
 #include <algorithm>
@@ -412,6 +413,7 @@ ModuleRegistry &moduleRegistry()
         spectrumDefinition(),
         formattedTextDefinition(),
         textDisplayDefinition(),
+        webApiDefinition(),
     }};
     return registry;
 }
@@ -498,6 +500,8 @@ const ParameterDefinition *parameterDefinition(const ModuleDefinition &module, c
 
 bool acceptsParameter(const ParameterDefinition &parameter, const QJsonValue &value)
 {
+    if (parameter.kind == ParameterKind::WebApiRoutes)
+        return validateWebApiRoutes(value).isEmpty();
     if (parameter.kind == ParameterKind::Color) {
         const QString color = value.toString();
         return color.size() == 7 && color.startsWith('#') && QColor(color).isValid();

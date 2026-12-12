@@ -209,6 +209,24 @@ qint64 WaveformViewport::sampleCount(int channel) const
     return channel >= 0 && channel < channels ? tracks[channel].count : 0;
 }
 
+std::shared_ptr<const WaveformViewport> WaveformViewport::fromSamples(WaveformView view, QList<QList<QPointF>> samples)
+{
+    if (samples.isEmpty() || samples.size() > maxScopeChannels)
+        return {};
+    auto result = std::make_shared<WaveformViewport>();
+    result->range = view;
+    result->channels = int(samples.size());
+    for (int channel = 0; channel < result->channels; ++channel) {
+        auto &track = result->tracks[channel];
+        track.count = samples[channel].size();
+        track.reader = std::make_shared<const ReadSamples>(
+            [points = std::move(samples[channel])](qint64 offset, qsizetype count) {
+                return points.sliced(qsizetype(offset), count);
+            });
+    }
+    return result;
+}
+
 std::shared_ptr<const WaveformViewport> WaveformViewport::singleChannel(int channel) const
 {
     if (channel < 0 || channel >= channels)

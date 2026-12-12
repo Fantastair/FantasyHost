@@ -150,6 +150,7 @@ public:
     WaveformView view() const { return range; }
     int channelCount() const { return channels; }
     int firstSourceChannel() const { return sourceOffset; }
+    static std::shared_ptr<const WaveformViewport> fromSamples(WaveformView view, QList<QList<QPointF>> samples);
     std::shared_ptr<const WaveformViewport> singleChannel(int channel) const;
     std::shared_ptr<const WaveformViewport> withChannelReaders(const std::array<Reader, maxScopeChannels> &readers) const;
     qint64 sampleCount(int channel) const;

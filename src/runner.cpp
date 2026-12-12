@@ -2,6 +2,7 @@
 #include "filemodule.h"
 #include "spectrum.h"
 #include "waveform.h"
+#include "webapi.h"
 
 #include <QSet>
 #include <QTimer>
@@ -9,6 +10,12 @@
 GraphRunner::GraphRunner(QObject *parent) : QObject(parent) {}
 
 GraphRunner::~GraphRunner() { reset(); }
+
+WebApiModule *GraphRunner::webApi(const QUuid &id)
+{
+    const auto found = modules.find(id);
+    return found == modules.end() ? nullptr : dynamic_cast<WebApiModule *>(found->second.module.get());
+}
 
 void GraphRunner::sync(const Graph &graph)
 {

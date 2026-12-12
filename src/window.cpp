@@ -9,6 +9,7 @@
 #include "screencolorpicker.h"
 #include "textdisplay.h"
 #include "waveform.h"
+#include "webapi.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -931,6 +932,11 @@ void MainWindow::refreshInspector()
     inspectorLayout->addWidget(name);
     if (!definition.displaysImage && !definition.displaysPlainText)
         inspectorLayout->addWidget(wrappedLabel(definition.description, pane));
+    if (definition.id == webApiType) {
+        createWebApiControls(pane, *node);
+        inspectorLayout->addStretch();
+        return;
+    }
     if (definition.id == fileModuleType) {
         createFileControls(pane, *node);
         inspectorLayout->addStretch();

@@ -64,6 +64,7 @@ private:
     void refreshOpenMvRows(const Node &node);
     void createSerialControls(QWidget *pane, const Node &node);
     void createFileControls(QWidget *pane, const Node &node);
+    void createWebApiControls(QWidget *pane, const Node &node);
     void chooseFileBinding(const QUuid &id);
     void createScopeControls(QWidget *pane, const QUuid &id);
     void createRecorderControls(QWidget *pane, const QUuid &id);

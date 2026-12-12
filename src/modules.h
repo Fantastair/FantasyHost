@@ -16,7 +16,7 @@ class WaveformViewport;
 struct SpectrumFrame;
 
 enum class DataType { Bytes, Number, Waveform, WaveformChannel, Any, Control, Image, ImageOrBytes, Switch, Color, FileRead, FileWrite };
-enum class ParameterKind { Number, SerialPort, Choice, TextTemplate, Color, Path };
+enum class ParameterKind { Number, SerialPort, Choice, TextTemplate, Color, Path, WebApiRoutes };
 enum class ControlCommand { Start, Pause, Resume, Stop };
 enum class ControlAction { RunStop, PauseResume };
 enum class ControlState { Stopped, Running, Paused };

@@ -4,6 +4,7 @@
 #include "openmv.h"
 #include "scope.h"
 #include "textdisplay.h"
+#include "webapi.h"
 
 #include <QFile>
 #include <QJsonArray>
@@ -69,10 +70,15 @@ const Node *Graph::node(const QUuid &id) const
     return found == nodes_.cend() ? nullptr : &found.value();
 }
 
+bool Graph::hasWebApi() const
+{
+    return std::any_of(nodes_.cbegin(), nodes_.cend(), [](const Node &node) { return node.type == webApiType; });
+}
+
 QUuid Graph::addNode(const QString &type, QPointF position)
 {
     const ModuleDefinition *definition = moduleDefinition(type);
-    if (!definition)
+    if (!definition || (type == webApiType && hasWebApi()))
         return {};
     const QUuid id = QUuid::createUuid();
     nodes_.insert(id, Node{id, type, position, moduleDefaultParameters(*definition), {}});
@@ -209,12 +215,13 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
         }
         if (output->type == DataType::FileWrite && connection.from == from)
             return "每个文件写入输出只能绑定一个目标。";
-        // A writer's target binding does not carry downstream packets.
-        if (connection.to.port == fileWritePort && node(connection.to.node)->type == fileModuleType)
+        const QString &targetType = node(connection.to.node)->type;
+        // A file target binding and an API snapshot both terminate downstream delivery.
+        if (targetType == webApiType || (connection.to.port == fileWritePort && targetType == fileModuleType))
             continue;
         downstream.insert(connection.from.node, connection.to.node);
     }
-    if (output->type == DataType::FileWrite)
+    if (output->type == DataType::FileWrite || target->type == webApiType)
         return {};
 
     QList<QUuid> pending{to.node};
@@ -328,6 +335,10 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
         const ModuleDefinition *definition = moduleDefinition(type);
         if (!definition) {
             error = QString("工程包含未知模块类型：%1").arg(type);
+            return false;
+        }
+        if (type == webApiType && candidate.hasWebApi()) {
+            error = "每个工程只能包含一个 Web API 模块。";
             return false;
         }
         const QJsonValue x = object.value("x");
@@ -479,6 +490,10 @@ bool Graph::insertGraph(const Graph &source, QPointF topLeft, QList<QUuid> *adde
 {
     if (source.nodes().isEmpty()) {
         error = "没有可加入的模块。";
+        return false;
+    }
+    if (source.hasWebApi() && hasWebApi()) {
+        error = "当前工程已有 Web API 模块。";
         return false;
     }
     QPointF origin;

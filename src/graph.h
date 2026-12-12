@@ -39,6 +39,7 @@ public:
     const QMap<QUuid, Node> &nodes() const { return nodes_; }
     const QMap<QUuid, Connection> &connections() const { return connections_; }
     const Node *node(const QUuid &id) const;
+    bool hasWebApi() const;
 
     QUuid addNode(const QString &type, QPointF position);
     void moveNode(const QUuid &id, QPointF position);

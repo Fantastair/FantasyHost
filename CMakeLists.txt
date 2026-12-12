@@ -6,6 +6,7 @@ if(NOT PROJECT_IS_TOP_LEVEL)
     set(QT_PROMOTE_TO_GLOBAL_TARGETS ON)
 endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets SerialPort Concurrent)
+find_package(Threads REQUIRED)
 if(PROJECT_IS_TOP_LEVEL AND CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     get_target_property(qt_min_macos Qt6::Core QT_DARWIN_MIN_DEPLOYMENT_TARGET)
     if(qt_min_macos)
@@ -48,6 +49,9 @@ add_library(FantasyHostCore STATIC
     src/scope.cpp src/scope.h src/sampledecoder.h
     src/spectrum.cpp src/spectrum.h
     src/waveform.cpp src/waveform.h
+    src/webapi.cpp src/webapi.h
+    src/webapicodec.cpp src/webapicodec.h
+    src/webapisettings.cpp
     src/theme.cpp src/theme.h
     src/canvas.cpp src/canvas.h
     src/window.cpp src/window.h
@@ -56,10 +60,11 @@ add_library(FantasyHost::Host ALIAS FantasyHostCore)
 target_compile_features(FantasyHostCore PUBLIC cxx_std_17)
 target_compile_definitions(FantasyHostCore PRIVATE QT_NO_KEYWORDS)
 target_include_directories(FantasyHostCore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(FantasyHostCore PUBLIC Qt6::Widgets PRIVATE Qt6::SerialPort Qt6::Concurrent)
+target_include_directories(FantasyHostCore SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib")
+target_link_libraries(FantasyHostCore PUBLIC Qt6::Widgets PRIVATE Qt6::SerialPort Qt6::Concurrent Threads::Threads)
 if(WIN32)
     target_sources(FantasyHostCore PRIVATE src/windowstitlebar.cpp src/windowstitlebar.h)
-    target_link_libraries(FantasyHostCore PRIVATE comctl32 dwmapi gdi32 ole32 runtimeobject shell32 uuid)
+    target_link_libraries(FantasyHostCore PRIVATE comctl32 dwmapi gdi32 ole32 runtimeobject shell32 uuid ws2_32)
 endif()
 if(FANTASYHOST_OPENGL AND TARGET Qt6::OpenGLWidgets)
     target_link_libraries(FantasyHostCore PRIVATE Qt6::OpenGLWidgets)
@@ -106,6 +111,12 @@ if(WIN32)
 endif()
 
 install(TARGETS FantasyHost BUNDLE DESTINATION . RUNTIME DESTINATION bin)
+if(APPLE)
+    set(license_destination "FantasyHost.app/Contents/Resources/licenses")
+else()
+    set(license_destination "bin/licenses")
+endif()
+install(FILES third_party/cpp-httplib/LICENSE DESTINATION "${license_destination}" RENAME cpp-httplib.txt)
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND Qt6_VERSION VERSION_LESS 6.8 AND TARGET Qt6::macdeployqt)
     # Qt 6.5–6.7 can't forward signing options through qt_generate_deploy_app_script.
     install(CODE [[

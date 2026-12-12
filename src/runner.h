@@ -8,6 +8,8 @@
 #include <QQueue>
 #include <map>
 
+class WebApiModule;
+
 class GraphRunner : public QObject {
     Q_OBJECT
 
@@ -28,6 +30,7 @@ public:
     bool sendManual(const QUuid &id, const QString &text, QString &error);
     bool triggerControl(const QUuid &id, ControlCommand command);
     void activateControl(const QUuid &id, ControlAction action);
+    WebApiModule *webApi(const QUuid &id);
     QString status(const QUuid &id) const { return statuses.value(id); }
 
 Q_SIGNALS:
