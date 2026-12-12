@@ -6,6 +6,7 @@
 #include <QImageReader>
 #include <QSerialPort>
 #include <QSerialPortInfo>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QStringList>
 #include <QTimer>
@@ -178,12 +179,10 @@ public:
             if (capture.script.isEmpty())
                 return false;
         }
-        const auto ports = QSerialPortInfo::availablePorts();
         QString name = parameters.value("port").toString().trimmed();
         if (name.isEmpty()) {
+            const auto ports = availableSerialPorts(true);
             for (const QSerialPortInfo &port : ports) {
-                if (!isOpenMvPort(port))
-                    continue;
                 if (!name.isEmpty()) {
                     error = "检测到多个 OpenMV 串口，请选择要连接的端口。";
                     return false;
@@ -1032,6 +1031,24 @@ bool isOpenMvPort(const QSerialPortInfo &port)
 {
     return (port.vendorIdentifier() == 0x1209 && port.productIdentifier() == 0xabd1)
         || port.description().contains("OpenMV", Qt::CaseInsensitive);
+}
+
+QList<QSerialPortInfo> availableSerialPorts(bool openMvOnly)
+{
+    auto ports = QSerialPortInfo::availablePorts();
+    if (openMvOnly)
+        ports.removeIf([](const QSerialPortInfo &port) { return !isOpenMvPort(port); });
+#ifdef Q_OS_MACOS
+    // macOS exposes a call-out and a dial-in name for the same serial device.
+    QSet<QString> names;
+    for (const auto &port : std::as_const(ports))
+        names.insert(port.portName());
+    ports.removeIf([&names](const QSerialPortInfo &port) {
+        const QString name = port.portName();
+        return name.startsWith("tty.") && names.contains("cu." + name.sliced(4));
+    });
+#endif
+    return ports;
 }
 
 ModuleDefinition openMvDefinition()

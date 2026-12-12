@@ -5,16 +5,15 @@
 #include "openmv.h"
 
 #include "filter.h"
+#include "sampledecoder.h"
 #include "scope.h"
 #include "spectrum.h"
 #include "textdisplay.h"
 
 #include <QSerialPort>
-#include <QtEndian>
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 
 namespace {
 constexpr qsizetype maxSerialQueue = 1024 * 1024;
@@ -119,38 +118,35 @@ public:
 
     void resetInput(const QString &port) override
     {
-        const int channel = port.mid(2).toInt() - 1;
+        const int channel = channelPortIndex(port);
         if (channel >= 0 && channel < maxScopeChannels)
             streams[channel] = {};
     }
 
     void receive(const QString &port, const Packet &packet) override
     {
-        if (!port.startsWith("ch"))
-            return;
-        const int channel = port.sliced(2).toInt() - 1;
+        const int channel = channelPortIndex(port);
         const int channelCount = scopeChannels(parameters);
         const bool interleaved = parameters.value("layout").toString() == "frame";
         if (channel < 0 || channel >= channelCount || (interleaved && channel != 0))
             return;
         if (const auto *number = std::get_if<double>(&packet)) {
-            if (!interleaved && validSample(*number))
+            if (!interleaved && SampleDecoder::validSample(*number))
                 io.samples(channel, {*number});
             return;
         }
 
         const int valuesPerFrame = interleaved ? channelCount : 1;
-        Batches batches;
-        Stream &stream = streams[channel];
-        const QString format = parameters.value("encoding").toString();
-        const qint64 before = invalid;
         const auto *bytes = std::get_if<QByteArray>(&packet);
         if (!bytes)
             return;
-        if (format == "text")
-            readText(stream, *bytes, valuesPerFrame, batches);
-        else
-            readBinary(stream, *bytes, format, valuesPerFrame, batches);
+        std::array<QList<double>, maxScopeChannels> batches;
+        const QString format = parameters.value("encoding").toString();
+        const qint64 before = invalid;
+        invalid += streams[channel].decode(*bytes, format, valuesPerFrame, maxTextFrame, [&](const auto &frame) {
+            for (int i = 0; i < valuesPerFrame; ++i)
+                batches[i].append(frame[i]);
+        });
 
         bool receivedSamples = false;
         for (int i = 0; i < valuesPerFrame; ++i) {
@@ -178,103 +174,7 @@ private:
         }
     }
 
-    using Batches = std::array<QList<double>, maxScopeChannels>;
-    using Frame = std::array<double, maxScopeChannels>;
-    struct Stream {
-        QByteArray tail;
-        bool discardLine = false;
-    };
-
-    static bool validSample(double number) { return std::isfinite(number) && std::abs(number) <= 1e100; }
-
-    void append(const Frame &frame, int width, Batches &batches)
-    {
-        for (int i = 0; i < width; ++i) {
-            if (!validSample(frame[i])) {
-                ++invalid;
-                return;
-            }
-        }
-        for (int i = 0; i < width; ++i)
-            batches[i].append(frame[i]);
-    }
-
-    void readLine(QByteArray line, int width, Batches &batches)
-    {
-        line = line.trimmed();
-        if (line.isEmpty())
-            return;
-        line.replace(';', ',');
-        const QList<QByteArray> fields = line.contains(',') ? line.split(',') : line.simplified().split(' ');
-        if (fields.size() != width) {
-            ++invalid;
-            return;
-        }
-        Frame frame{};
-        for (int i = 0; i < width; ++i) {
-            bool ok = false;
-            frame[i] = fields[i].trimmed().toDouble(&ok);
-            if (!ok) {
-                ++invalid;
-                return;
-            }
-        }
-        append(frame, width, batches);
-    }
-
-    void readText(Stream &stream, const QByteArray &bytes, int width, Batches &batches)
-    {
-        for (const char byte : bytes) {
-            if (byte == '\n') {
-                if (!stream.discardLine)
-                    readLine(std::move(stream.tail), width, batches);
-                stream.tail.clear();
-                stream.discardLine = false;
-            } else if (!stream.discardLine) {
-                if (stream.tail.size() < maxTextFrame) {
-                    stream.tail.append(byte);
-                } else {
-                    ++invalid;
-                    stream.tail.clear();
-                    stream.discardLine = true;
-                }
-            }
-        }
-    }
-
-    void readBinary(Stream &stream, const QByteArray &bytes, const QString &format, int width, Batches &batches)
-    {
-        const bool byteFormat = format == "u8";
-        const bool floatFormat = format == "f32le";
-        const bool unsignedFormat = format == "u16le";
-        const int sampleBytes = byteFormat ? 1 : floatFormat ? 4 : 2;
-        const int frameBytes = sampleBytes * width;
-        const QByteArray block = stream.tail + bytes;
-        qsizetype offset = 0;
-        for (; offset + frameBytes <= block.size(); offset += frameBytes) {
-            Frame frame{};
-            for (int i = 0; i < width; ++i) {
-                const char *sample = block.constData() + offset + sampleBytes * i;
-                if (byteFormat) {
-                    frame[i] = static_cast<quint8>(*sample);
-                } else if (floatFormat) {
-                    const quint32 bits = qFromLittleEndian<quint32>(sample);
-                    float value;
-                    static_assert(sizeof(value) == sizeof(bits));
-                    std::memcpy(&value, &bits, sizeof(value));
-                    frame[i] = value;
-                } else if (unsignedFormat) {
-                    frame[i] = qFromLittleEndian<quint16>(sample);
-                } else {
-                    frame[i] = qFromLittleEndian<qint16>(sample);
-                }
-            }
-            append(frame, width, batches);
-        }
-        stream.tail = block.sliced(offset);
-    }
-
-    std::array<Stream, maxScopeChannels> streams;
+    std::array<SampleDecoder, maxScopeChannels> streams;
     qint64 invalid = 0;
     bool reportedData = false;
 };

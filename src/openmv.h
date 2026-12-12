@@ -25,6 +25,7 @@ inline constexpr std::array<OpenMvLed, 3> openMvLegacyRgbLeds{{
 int openMvLegacyRgbIndex(const QString &port);
 bool migrateOpenMvRgbSettings(QJsonObject &settings, bool hasLegacyWires);
 bool isOpenMvPort(const QSerialPortInfo &port);
+QList<QSerialPortInfo> availableSerialPorts(bool openMvOnly);
 ModuleDefinition openMvDefinition();
 QList<ParameterDefinition> openMvParameters();
 bool openMvParameterVisible(const ParameterDefinition &parameter, const QJsonObject &settings);

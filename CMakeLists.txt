@@ -6,11 +6,31 @@ if(NOT PROJECT_IS_TOP_LEVEL)
     set(QT_PROMOTE_TO_GLOBAL_TARGETS ON)
 endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets SerialPort Concurrent)
+if(PROJECT_IS_TOP_LEVEL AND CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    get_target_property(qt_min_macos Qt6::Core QT_DARWIN_MIN_DEPLOYMENT_TARGET)
+    if(qt_min_macos)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "${qt_min_macos}")
+    endif()
+endif()
 qt_standard_project_setup()
 option(FANTASYHOST_OPENGL "Build the optional OpenGL canvas viewport" ON)
 option(FANTASYHOST_BUILD_APP "Build the standalone FantasyHost application" ${PROJECT_IS_TOP_LEVEL})
 if(FANTASYHOST_OPENGL)
     find_package(Qt6OpenGLWidgets 6.5 QUIET)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND TARGET WrapOpenGL::WrapOpenGL)
+    # Older QtGui packages request AGL even for a software-only viewport.
+    # The framework may exist on the host but be absent from the selected SDK.
+    get_target_property(qt_gl_libs WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
+    if(qt_gl_libs MATCHES "AGL")
+        include(CheckLinkerFlag)
+        check_linker_flag(CXX "SHELL:-framework AGL" FANTASYHOST_HAS_AGL)
+        if(NOT FANTASYHOST_HAS_AGL)
+            list(FILTER qt_gl_libs EXCLUDE REGEX "(^|/| )AGL(\\.framework(/AGL)?)?$")
+            set_property(TARGET WrapOpenGL::WrapOpenGL PROPERTY INTERFACE_LINK_LIBRARIES "${qt_gl_libs}")
+        endif()
+    endif()
 endif()
 
 add_library(FantasyHostCore STATIC
@@ -25,7 +45,7 @@ add_library(FantasyHostCore STATIC
     src/filter.cpp src/filter.h
     src/textdisplay.cpp src/textdisplay.h
     src/runner.cpp src/runner.h
-    src/scope.cpp src/scope.h
+    src/scope.cpp src/scope.h src/sampledecoder.h
     src/spectrum.cpp src/spectrum.h
     src/waveform.cpp src/waveform.h
     src/theme.cpp src/theme.h
@@ -49,12 +69,29 @@ if(MSVC)
     target_compile_options(FantasyHostCore PUBLIC /utf-8)
 endif()
 
+if(PROJECT_IS_TOP_LEVEL)
+    option(BUILD_TESTING "Build FantasyHost regression tests" OFF)
+    if(BUILD_TESTING)
+        enable_testing()
+        add_executable(FantasyHostTests tests/regression.cpp)
+        target_link_libraries(FantasyHostTests PRIVATE FantasyHost::Host)
+        add_test(NAME FantasyHostRegression COMMAND FantasyHostTests)
+    endif()
+endif()
+
 if(NOT FANTASYHOST_BUILD_APP)
     return()
 endif()
 
 qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE src/main.cpp)
 target_link_libraries(FantasyHost PRIVATE FantasyHost::Host)
+if(APPLE)
+    set_target_properties(FantasyHost PROPERTIES
+        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.fantastair.FantasyHost
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    )
+endif()
 if(WIN32)
     enable_language(RC)
     set(FANTASYHOST_MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/src/fantasyhost.manifest")
@@ -69,12 +106,24 @@ if(WIN32)
 endif()
 
 install(TARGETS FantasyHost BUNDLE DESTINATION . RUNTIME DESTINATION bin)
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND Qt6_VERSION VERSION_LESS 6.8 AND TARGET Qt6::macdeployqt)
+    # Qt 6.5–6.7 can't forward signing options through qt_generate_deploy_app_script.
+    install(CODE [[
+        execute_process(COMMAND "$<TARGET_FILE:Qt6::macdeployqt>" FantasyHost.app
+            -appstore-compliant -always-overwrite -codesign=-
+            WORKING_DIRECTORY "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    ]])
+    return()
+endif()
 if(WIN32 AND Qt6_VERSION VERSION_GREATER_EQUAL 6.8)
     set(deploy_options DEPLOY_TOOL_OPTIONS
         --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw
         --skip-plugin-types generic,networkinformation,tls
         --include-plugins qjpeg
     )
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND Qt6_VERSION VERSION_GREATER_EQUAL 6.8)
+    set(deploy_options DEPLOY_TOOL_OPTIONS -codesign=-)
 endif()
 qt_generate_deploy_app_script(
     TARGET FantasyHost

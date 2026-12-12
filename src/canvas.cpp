@@ -2608,6 +2608,10 @@ void Canvas::keyPressEvent(QKeyEvent *event)
         const QPointF position = viewport()->rect().contains(cursor)
             ? mapToScene(cursor) : mapToScene(viewport()->rect().center());
         pasteClipboard(position);
+#ifdef Q_OS_MACOS
+    } else if (event->key() == Qt::Key_Backspace && event->modifiers() == Qt::NoModifier) {
+        removeSelection();
+#endif
     } else if (event->key() == Qt::Key_Delete) {
         removeSelection();
     } else if (event->key() == Qt::Key_Space) {

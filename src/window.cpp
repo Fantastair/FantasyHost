@@ -344,7 +344,12 @@ MainWindow::MainWindow(QWidget *parent)
     createDockPanels();
     createActions();
 
-    statusBar()->addWidget(new QLabel("滚轮缩放  ·  中键平移  ·  拖动端口接线", this), 1);
+    auto *hint = new QLabel("滚轮缩放  ·  中键或空格加左键平移  ·  拖动端口接线", this);
+    statusBar()->addWidget(hint, 1);
+    // A command-line project can post its message before the status bar is shown.
+    connect(statusBar(), &QStatusBar::messageChanged, hint, [hint](const QString &text) {
+        hint->setVisible(text.isEmpty());
+    });
     zoomStatus = new QLabel("100%", this);
     zoomStatus->setMinimumWidth(56);
     zoomStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -507,7 +512,9 @@ void MainWindow::createActions()
     saveAction->setShortcut(QKeySequence::Save);
     file->addAction("另存为…", this, [this] { saveProject(true); })->setShortcut(QKeySequence::SaveAs);
     file->addSeparator();
-    file->addAction("退出", this, &QWidget::close)->setShortcut(QKeySequence::Quit);
+    QAction *quit = file->addAction("退出", this, &QWidget::close);
+    quit->setMenuRole(QAction::QuitRole);
+    quit->setShortcut(QKeySequence::Quit);
 
     auto *view = menu->addMenu("视图(&V)");
     QAction *fit = view->addAction("适配画布", canvas, &Canvas::fitGraph);
@@ -1140,9 +1147,8 @@ void MainWindow::refreshInspector()
                 const QString text = combo->currentText();
                 const QSignalBlocker hold(combo);
                 combo->clear();
-                for (const QSerialPortInfo &port : QSerialPortInfo::availablePorts()) {
-                    if (camera && !isOpenMvPort(port))
-                        continue;
+                const auto ports = availableSerialPorts(camera);
+                for (const QSerialPortInfo &port : ports) {
                     combo->addItem(port.portName());
                     combo->setItemData(combo->count() - 1, port.description(), Qt::ToolTipRole);
                 }
@@ -1224,7 +1230,6 @@ QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node,
     actions->addWidget(insert);
     auto *apply = new QPushButton("应用", section);
     apply->setObjectName("applyTextTemplate");
-    apply->setToolTip("Ctrl+Enter");
     actions->addWidget(apply);
     layout->addLayout(actions);
 
@@ -1240,6 +1245,7 @@ QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node,
     });
     auto *shortcut = new QShortcut(editor);
     shortcut->setKeys({QKeySequence(Qt::CTRL | Qt::Key_Return), QKeySequence(Qt::CTRL | Qt::Key_Enter)});
+    apply->setToolTip(shortcut->key().toString(QKeySequence::NativeText));
     shortcut->setContext(Qt::WidgetShortcut);
     shortcut->setAutoRepeat(false);
     connect(shortcut, &QShortcut::activated, apply, &QPushButton::click);

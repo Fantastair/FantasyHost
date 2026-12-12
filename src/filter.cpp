@@ -1,4 +1,5 @@
 #include "filter.h"
+#include "sampledecoder.h"
 #include "waveform.h"
 
 #include <QByteArray>
@@ -114,6 +115,7 @@ std::vector<double> kernel(const Settings &settings, double interval)
         case Mode::HighPass: weight = impulse - lower; break;
         case Mode::BandPass: weight = lowPass(high, offset) - lower; break;
         case Mode::BandStop: weight = impulse - (lowPass(high, offset) - lower); break;
+        case Mode::Notch:
         case Mode::Bypass:
         case Mode::LowPass: break;
         }
@@ -244,18 +246,11 @@ bool separateChannels(const QJsonObject &parameters) { return parameters.value("
 
 bool streamMode(const QJsonObject &parameters) { return parameters.value("processType").toString() == "stream"; }
 
-int streamChannels(const QJsonObject &parameters)
-{
-    return std::clamp(parameters.value("channels").toInt(1), 1, maxScopeChannels);
-}
-
 double streamRate(const QJsonObject &parameters)
 {
     const double rate = parameters.value("sampleRate").toDouble(1000);
     return rate >= 1 ? rate : 1000;
 }
-
-bool usableSample(double value) { return std::isfinite(value) && std::abs(value) <= 1e100; }
 
 void appendFloat(QByteArray &buffer, double value)
 {
@@ -290,27 +285,29 @@ public:
                 taps[half - offset] = weights[offset];
             }
         }
-        reset();
+        for (int channel = 0; channel < maxScopeChannels; ++channel)
+            reset(channel);
     }
 
-    void reset()
+    void reset(int channel)
     {
-        for (auto &filter : biquads)
-            filter.reset();
-        for (auto &window : windows)
-            window.assign(taps.size(), 0.0);
+        biquads[channel].reset();
+        windows[channel].assign(taps.size() * 2, 0.0);
+        heads[channel] = 0;
     }
-
-    bool empty() const { return taps.empty() && !secondOrder; }
 
     double push(int channel, double value)
     {
         if (secondOrder)
             return biquads[channel].push(value);
-        std::vector<double> &window = windows[channel];
-        if (window.size() > 1)
-            std::memmove(window.data() + 1, window.data(), (window.size() - 1) * sizeof(double));
-        window[0] = value;
+        if (taps.size() == 1)
+            return value;
+
+        // Mirror the ring so every dot product reads one contiguous, newest-first span.
+        auto &head = heads[channel];
+        head = head == 0 ? taps.size() - 1 : head - 1;
+        double *window = windows[channel].data() + head;
+        window[0] = window[taps.size()] = value;
         double sum = 0.0;
         for (size_t tap = 0; tap < taps.size(); ++tap)
             sum += taps[tap] * window[tap];
@@ -320,6 +317,7 @@ public:
 private:
     std::array<Biquad, maxScopeChannels> biquads;
     std::array<std::vector<double>, maxScopeChannels> windows;
+    std::array<size_t, maxScopeChannels> heads{};
     std::vector<double> taps;
     bool secondOrder = false;
 };
@@ -347,9 +345,15 @@ public:
     void resetInput(const QString &port) override
     {
         if (streamMode(parameters)) {
-            stream.reset();
-            tail.clear();
-            discardLine = false;
+            const int channel = channelPortIndex(port);
+            const int count = scopeChannels(parameters);
+            const bool interleaved = !separateChannels(parameters);
+            if (channel < 0 || channel >= count || (interleaved && channel != 0))
+                return;
+            decoders[channel] = {};
+            const int width = interleaved ? count : 1;
+            for (int i = 0; i < width; ++i)
+                stream.reset(channel + i);
             return;
         }
         if (Slot *slot = inputSlot(port)) {
@@ -368,8 +372,6 @@ public:
     }
 
 private:
-    using Frame = std::array<double, maxScopeChannels>;
-
     struct Slot {
         WaveformPacket input;
         WaveformPacket output;
@@ -395,8 +397,7 @@ private:
         settings = readSettings(parameters);
         if (streamMode(parameters)) {
             stream.configure(settings, streamRate(parameters));
-            tail.clear();
-            discardLine = false;
+            decoders = {};
             invalid = 0;
             slotsByChannel = {};
             reportStatus();
@@ -442,105 +443,24 @@ private:
 
     void receiveStream(const QString &port, const QByteArray &bytes)
     {
-        const int count = streamChannels(parameters);
+        const int count = scopeChannels(parameters);
         const bool interleaved = !separateChannels(parameters);
-        const int channel = interleaved ? 0 : channelPortIndex(port);
-        if (channel < 0 || channel >= count || port != channelPortId(channel))
+        const int channel = channelPortIndex(port);
+        if (channel < 0 || channel >= count || (interleaved && channel != 0))
             return;
         const int width = interleaved ? count : 1;
-        QList<Frame> frames;
-        decode(bytes, width, frames);
-        std::array<QByteArray, maxScopeChannels> output;
-        for (const Frame &frame : frames) {
-            if (interleaved) {
-                for (int index = 0; index < count; ++index)
-                    appendFloat(output[0], stream.push(index, frame[index]));
-            } else {
-                appendFloat(output[channel], stream.push(channel, frame[0]));
-            }
-        }
-        for (int index = 0; index < count; ++index) {
-            if (!output[index].isEmpty())
-                io.publish(channelPortId(index), output[index]);
-        }
-        if (invalid != reportedInvalid) {
-            reportedInvalid = invalid;
+        const QString format = parameters.value("encoding").toString();
+        QByteArray output;
+        const auto skipped = decoders[channel].decode(bytes, format, width, 256, [&](const auto &frame) {
+            for (int i = 0; i < width; ++i)
+                appendFloat(output, stream.push(channel + i, frame[i]));
+        });
+        if (!output.isEmpty())
+            io.publish(port, output);
+        if (skipped) {
+            invalid += skipped;
             io.report(QString("已跳过 %1 帧无效数据").arg(invalid));
         }
-    }
-
-    void decode(const QByteArray &bytes, int width, QList<Frame> &frames)
-    {
-        const QString format = parameters.value("encoding").toString();
-        if (format == "text") {
-            for (const char byte : bytes) {
-                if (byte == '\n') {
-                    if (!discardLine)
-                        parseLine(tail, width, frames);
-                    tail.clear();
-                    discardLine = false;
-                } else if (!discardLine) {
-                    if (tail.size() < 256) {
-                        tail.append(byte);
-                    } else {
-                        ++invalid;
-                        tail.clear();
-                        discardLine = true;
-                    }
-                }
-            }
-            return;
-        }
-        const bool byteFormat = format == "u8";
-        const bool floatFormat = format == "f32le";
-        const bool unsignedFormat = format == "u16le";
-        const int sampleBytes = byteFormat ? 1 : floatFormat ? 4 : 2;
-        const int frameBytes = sampleBytes * width;
-        const QByteArray block = tail + bytes;
-        qsizetype offset = 0;
-        for (; offset + frameBytes <= block.size(); offset += frameBytes) {
-            Frame frame{};
-            for (int index = 0; index < width; ++index) {
-                const char *sample = block.constData() + offset + sampleBytes * index;
-                if (byteFormat) {
-                    frame[index] = static_cast<quint8>(*sample);
-                } else if (floatFormat) {
-                    const quint32 bits = qFromLittleEndian<quint32>(sample);
-                    float value = 0;
-                    std::memcpy(&value, &bits, sizeof(value));
-                    frame[index] = value;
-                } else if (unsignedFormat) {
-                    frame[index] = qFromLittleEndian<quint16>(sample);
-                } else {
-                    frame[index] = qFromLittleEndian<qint16>(sample);
-                }
-            }
-            frames.append(frame);
-        }
-        tail = block.mid(offset);
-    }
-
-    void parseLine(QByteArray line, int width, QList<Frame> &frames)
-    {
-        line = line.trimmed();
-        if (line.isEmpty())
-            return;
-        line.replace(';', ',');
-        const QList<QByteArray> fields = line.contains(',') ? line.split(',') : line.simplified().split(' ');
-        if (fields.size() != width) {
-            ++invalid;
-            return;
-        }
-        Frame frame{};
-        for (int index = 0; index < width; ++index) {
-            bool ok = false;
-            frame[index] = fields[index].trimmed().toDouble(&ok);
-            if (!ok || !usableSample(frame[index])) {
-                ++invalid;
-                return;
-            }
-        }
-        frames.append(frame);
     }
 
     void reportStatus() const
@@ -600,9 +520,8 @@ private:
     Settings settings{Mode::LowPass, 100, 100, 127};
     std::array<Slot, maxScopeChannels> slotsByChannel;
     StreamFilter stream;
-    QByteArray tail;
-    bool discardLine = false;
-    qint64 invalid = 0, reportedInvalid = 0;
+    std::array<SampleDecoder, maxScopeChannels> decoders;
+    qint64 invalid = 0;
 };
 
 QList<PortDefinition> filterPorts(const QJsonObject &parameters, bool output)
@@ -611,7 +530,7 @@ QList<PortDefinition> filterPorts(const QJsonObject &parameters, bool output)
         if (!separateChannels(parameters))
             return {{channelPortId(0), output ? "滤波采样" : "采样", DataType::Bytes}};
         QList<PortDefinition> ports;
-        for (int channel = 0; channel < streamChannels(parameters); ++channel)
+        for (int channel = 0; channel < scopeChannels(parameters); ++channel)
             ports.append({channelPortId(channel), QString("CH%1").arg(channel + 1), DataType::Bytes});
         return ports;
     }
