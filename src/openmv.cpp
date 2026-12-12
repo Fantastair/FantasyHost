@@ -204,14 +204,8 @@ public:
             }
 #ifdef Q_OS_WIN
             const auto handle = reinterpret_cast<HANDLE>(serial.handle());
-            // Let usbser.sys batch USB packets into each read during large frame transfers.
+            // Keep the large receive queue, but let Qt deliver short USBDBG replies immediately.
             SetupComm(handle, 2 * maxFrameBytes, maxOutputBytes);
-            COMMTIMEOUTS timeouts{};
-            if (GetCommTimeouts(handle, &timeouts)) {
-                timeouts.ReadIntervalTimeout = 2;
-                timeouts.ReadTotalTimeoutConstant = 10;
-                SetCommTimeouts(handle, &timeouts);
-            }
 #endif
             if (!serial.clear(QSerialPort::Input)) {
                 error = QString("无法清空 OpenMV 串口 %1：%2").arg(name, serial.errorString());
@@ -272,6 +266,7 @@ public:
         clearBoardPreviewStatus();
         startupClock.invalidate();
         scriptStopClock.invalidate();
+        framePollClock.invalidate();
         state = ControlState::Stopped;
         framebufferEnabled = false;
         connected = false;
@@ -487,6 +482,7 @@ private:
         if (!writeCommand(Command::EnableFramebuffer, 4, setting) || !flushWrites())
             return false;
         framebufferEnabled = enabled;
+        framePollClock.invalidate();
         return true;
     }
 
@@ -585,6 +581,7 @@ private:
                 return;
             }
             frameSize = QSize(int(width), int(height));
+            response.reserve(int(length));
             request(Command::FrameData, int(length));
             break;
         }
@@ -847,9 +844,13 @@ private:
                 rejectCapture("OpenMV 采集脚本已启动，相机尚未返回有效图像。");
             return;
         }
-        int interval = parameters.value("pollInterval").toInt(33);
+        int interval = parameters.value("pollInterval").toInt(openMvDefaultPollMs);
         if (waitingForScript)
             interval = std::max(interval, scriptStartupDelayMs - int(startupClock.elapsed()));
+        else if (framePollClock.isValid()) {
+            // The interval is measured between frame queries, including USB and decode time.
+            interval = int(std::max<qint64>(0, interval - framePollClock.elapsed()));
+        }
         pollTimer.start(interval);
     }
 
@@ -864,10 +865,12 @@ private:
             return;
         }
         pollAfterLed = false;
-        if (waitingForScript || !framebufferEnabled)
+        if (waitingForScript || !framebufferEnabled) {
             request(Command::OutputSize, 4);
-        else
+        } else {
+            framePollClock.start();
             request(Command::FrameInfo, 12);
+        }
     }
 
     int ledValue(const QJsonObject &settings) const
@@ -990,6 +993,7 @@ private:
     QTimer ledTimer;
     QElapsedTimer startupClock;
     QElapsedTimer scriptStopClock;
+    QElapsedTimer framePollClock;
     QElapsedTimer boardPreviewWait;
     QElapsedTimer boardStatusChecked;
     QByteArray response;

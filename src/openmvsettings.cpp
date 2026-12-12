@@ -92,7 +92,7 @@ QList<ParameterDefinition> openMvParameters()
         {"port", "USB 串口", ParameterKind::SerialPort, QString()},
         choice("source", "采集来源", "builtin", {{"builtin", "内置采集脚本"}, {"existing", "板载脚本"}}),
         choice("startMode", "连接后", "auto", {{"auto", "立即采集"}, {"control", "等待启动信号"}}),
-        number("pollInterval", "USB 轮询间隔 (ms)", 33, 1, 2000, {}, 0, true),
+        number("pollInterval", "USB 轮询间隔 (ms)", openMvDefaultPollMs, 1, 2000, {}, 0, true),
         choice(openMvFrameMode, "图像输出", "on", switchChoices, {}, true),
         choice("scriptOutput", "脚本输出", "on", switchChoices, {}, true),
 

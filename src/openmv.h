@@ -8,6 +8,7 @@ class QSerialPortInfo;
 
 inline const QString openMvType = QStringLiteral("openmv");
 inline const QString openMvFrameMode = QStringLiteral("frameMode");
+inline constexpr int openMvDefaultPollMs = 5;
 
 struct OpenMvLed {
     const char *id;
