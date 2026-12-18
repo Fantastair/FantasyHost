@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FantasyHost
+Comment=Connect devices, process data and visualize signals
+Comment[zh_CN]=连接设备、处理数据并展示信号
+Exec=FantasyHost %f
+Icon=FantasyHost
+Terminal=false
+Categories=Science;Engineering;

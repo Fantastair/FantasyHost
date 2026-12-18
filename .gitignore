@@ -1,3 +1,4 @@
 /build*/
 /out/
 /CMakeUserPresets.json
+/icons/node_modules/

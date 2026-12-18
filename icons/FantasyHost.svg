@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#378bff"/>
+      <stop offset="0.5" stop-color="#2455d9"/>
+      <stop offset="1" stop-color="#142780"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".45"/>
+      <stop offset=".48" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".26"/>
+    </linearGradient>
+    <linearGradient id="trace" x2=".4" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".57" stop-color="#f6fdff"/>
+      <stop offset="1" stop-color="#a0eaff"/>
+    </linearGradient>
+    <path id="f" fill-rule="evenodd" d="M25 90a15 15 0 0 1 7-12.7V55c0-18 11-30 30-30h42c0 11-7 18-19 18H62c-8 0-13 5-13 13h25c0 10-7 17-18 17h-7v5a15 15 0 1 1-24 12Zm10 0a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z"/>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#tile)"/>
+  <rect x="4" y="4" width="120" height="120" rx="29" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <use href="#f" y="3" fill="#000" opacity=".12"/>
+  <use href="#f" fill="url(#trace)"/>
+  <path id="mark" fill="#53ffe2" d="M88 55c4 17 7 21 23 25-16 4-19 8-23 25-4-17-7-21-23-25 16-4 19-8 23-25Z"/>
+</svg>

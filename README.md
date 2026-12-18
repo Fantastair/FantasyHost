@@ -1,4 +1,4 @@
-# FantasyHost
+# <img src="icons/FantasyHost.png" width="40" alt=""> FantasyHost
 
 FantasyHost 是用 C++ 和 Qt 6 Widgets 开发的桌面数据流工具。把设备输入、数据处理和结果展示模块放到画布上，再通过端口连成一条可运行的数据流。
 
@@ -197,6 +197,33 @@ int main(int argc, char *argv[])
 注册限于启动阶段，重复的模块 ID 会被拒绝。首次枚举或查询模块后，模块定义固定，供画布卡片持续引用。缺少所需模块时，打开工程会报告对应的模块 ID。更新底座后重新构建外层应用即可使用新的底座版本。
 
 ### 从零搭建外层应用（Windows x64）
+
+### 为外层应用生成图标
+
+[主图标](icons/FantasyHost.svg) 把字母 F 和接线端口组合在一起。外层应用可以保留这个轮廓，单独选择底色和右下角的符号。常规构建直接使用仓库中的 PNG、ICO 和 ICNS 文件。只有重新生成图标时才需要 Node.js 18 或更高版本和 npm。
+
+在外层项目根目录运行以下命令，假设底座位于 `FantasyHost` 子目录。
+
+```sh
+npm install --prefix FantasyHost/icons --no-save --ignore-scripts @resvg/resvg-js@2.6.2
+node FantasyHost/icons/generate.cjs icons/MyToolbox violet wave
+```
+
+第一个参数是输出路径（不带扩展名），同名的 `.png`、`.ico` 和 `.icns` 会被覆盖。配色可选 `blue`、`ocean`、`violet`、`ember`，符号可选 `star`、`fish`、`wave`。省略配色和符号时使用主图标的蓝色和星芒。将生成的三个文件保存在外层仓库中。
+
+在外层应用的 `qt_add_executable` 后加入以下调用。它将 PNG 编入 Qt 资源，并将 ICO 嵌入 Windows 程序或将 ICNS 放入 macOS 应用包。
+
+```cmake
+fantasyhost_set_icon(MyToolbox icons/MyToolbox)
+```
+
+在 `main.cpp` 引入 `#include <QIcon>`，创建 `QApplication app` 后、创建 `MainWindow` 前设置图标。资源路径使用输出文件的文件名。
+
+```cpp
+app.setWindowIcon(QIcon(QStringLiteral(":/icons/MyToolbox.png")));
+```
+
+要在 FantasyHost 仓库根目录更新主图标，先执行 `npm install --prefix icons --no-save --ignore-scripts @resvg/resvg-js@2.6.2`，再执行 `node icons/generate.cjs icons/FantasyHost`。
 
 下面沿用 FantasyBigFish 的搭建方式，以 `MyToolbox` 为例。把示例中的应用名换成自己的项目名即可。准备 Git、CMake 3.21 或更高版本、Ninja，以及安装了 **使用 C++ 的桌面开发** 工作负载的 Visual Studio 2022 或 Build Tools。Qt 安装示例使用 `uv` 提供的 `uvx`。
 

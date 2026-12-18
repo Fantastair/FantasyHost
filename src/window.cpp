@@ -584,6 +584,12 @@ void MainWindow::createWindowHeader(QMenuBar *menu, QToolBar *toolbar)
     auto *layout = new QHBoxLayout(header);
     layout->setContentsMargins(7, 1, 5, 1);
     layout->setSpacing(4);
+    if (!windowIcon().isNull()) {
+        auto *icon = new QLabel(header);
+        icon->setPixmap(windowIcon().pixmap(QSize(20, 20), devicePixelRatioF()));
+        icon->setAttribute(Qt::WA_TransparentForMouseEvents);
+        layout->addWidget(icon, 0, Qt::AlignVCenter);
+    }
     menu->setNativeMenuBar(false);
     layout->addWidget(menu, 0, Qt::AlignVCenter);
     layout->addWidget(toolbar);
