@@ -451,11 +451,9 @@ private:
 
     bool writeCommand(Command op, quint32 length, const QByteArray &body = {})
     {
-        QByteArray header(6, '\0');
-        header[0] = 0x30;
-        header[1] = char(op);
-        qToLittleEndian(length, header.data() + 2);
-        if (serial.write(header) != header.size())
+        char header[6] = {0x30, char(op)};
+        qToLittleEndian(length, header + 2);
+        if (serial.write(header, sizeof header) != sizeof header)
             return false;
         // USBDBG expects the command header and its host-to-camera payload in separate writes.
         return body.isEmpty() || (flushWrites() && serial.write(body) == body.size());
@@ -499,21 +497,34 @@ private:
 
     void readResponse()
     {
-        const QByteArray bytes = serial.readAll();
         if (ledExchange && !failed) {
-            readLedResponse(bytes);
+            readLedResponse(serial.readAll());
             return;
         }
-        if (failed || !expected)
-            return;
-        response.append(bytes);
-        if (response.size() < expected) {
-            if (!bytes.isEmpty() && command == Command::FrameData)
-                responseTimer.start(frameStallTimeoutMs);
+        if (failed || !expected) {
+            serial.readAll();
             return;
         }
-        if (response.size() > expected) {
+        // FrameInfo reserves the JPEG buffer. Read fragments directly into it.
+        const qsizetype offset = response.size();
+        const auto available = serial.bytesAvailable();
+        if (available > expected - offset) {
             fail("OpenMV 返回了意外的数据长度。");
+            return;
+        }
+        if (available <= 0)
+            return;
+        response.resize(offset + available);
+        const auto count = serial.read(response.data() + offset, available);
+        if (count < 0) {
+            response.resize(offset);
+            fail("无法读取 OpenMV 数据。");
+            return;
+        }
+        response.resize(offset + count);
+        if (response.size() < expected) {
+            if (count > 0 && command == Command::FrameData)
+                responseTimer.start(frameStallTimeoutMs);
             return;
         }
         responseTimer.stop();
@@ -790,7 +801,7 @@ private:
         else if (!imageOutputEnabled())
             status = QString("%1 · %2").arg(firmware, startupClock.isValid() ? "正在启动脚本" : "图像流已关闭");
         else if (boardScriptRunning.has_value())
-            status = QString("%1 · %2\n如需接管预览，请断开后改选「内置采集脚本」。")
+            status = QString("%1 · %2")
                 .arg(firmware, *boardScriptRunning ? "板载脚本运行中，暂无预览帧" : "板载脚本未运行，无预览帧");
         else if (!hasImage)
             status = QString("%1 · 正在等待图像").arg(firmware);

@@ -104,6 +104,7 @@ private:
     struct PortHit {
         Endpoint endpoint;
         bool output;
+        bool operator==(const PortHit &other) const { return output == other.output && endpoint == other.endpoint; }
     };
     struct WaveformDrag {
         QUuid node;
@@ -128,12 +129,13 @@ private:
     QString wireError(const PortHit &target) const;
     void updateWire(const QPoint &position);
     void cancelWire();
+    void resetGestures();
     NodeItem *resizeGripAt(const QPoint &position) const;
     void resizeCard(const QPoint &position);
     void scheduleRepaint(const QUuid &id);
     void scheduleRecordingViewport(const QUuid &id);
     void cancelRecordingCsv(const QUuid &id);
-    void updateWaveformHover(const QPoint &position);
+    void updateHover(const QPoint &position);
     void clearWaveformHover();
     void flushSamples();
 
@@ -162,6 +164,8 @@ private:
     std::optional<WaveformDrag> waveformDrag;
     std::optional<FileDrop> fileDrop;
     std::optional<PortHit> wireStart;
+    std::optional<PortHit> wireTarget;
+    bool wireValid = false;
     QGraphicsPathItem *draftWire = nullptr;
     QUuid resizingNode;
     QPointF resizeOrigin;

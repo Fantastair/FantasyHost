@@ -130,8 +130,8 @@ QString ColorSelection::text(const QString &format) const
 ModuleDefinition colorPickerDefinition()
 {
     const QList<ParameterChoice> formats{
-        {"hex", "HEX (#RRGGBB)"}, {"rgb", "RGB"}, {"hsv", "HSV"},
-        {"hsl", "HSL"}, {"packed", "打包 RGB (0xRRGGBB)"},
+        {"hex", "HEX"}, {"rgb", "RGB"}, {"hsv", "HSV"},
+        {"hsl", "HSL"}, {"packed", "打包 RGB"},
     };
     return {colorPickerType, "颜色选择器", "在画布上用色板或 RGB、HSV、HSL 分量滑块调色。", {},
         {{colorPort, "颜色", DataType::Color}, {colorTextPort, "格式化文本", DataType::Bytes}}, {

@@ -862,11 +862,14 @@ void paintWaveform(QPainter &painter, const QRectF &chart, const WaveformFrame &
         for (int tick = 0; tick <= verticalTicks; ++tick) {
             const double ratio = double(tick) / verticalTicks;
             const double y = plot.bottom() - ratio * plot.height();
+            // Suppress rounding residue at the zero crossing without changing sample precision.
+            const double value = view.value.low + ratio * view.value.span();
+            const bool zero = tick > 0 && tick < verticalTicks && std::abs(value) < view.value.span() * 1e-9;
             painter.setPen(grid);
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
             painter.setPen(colors.muted);
             painter.drawText(QRectF(valueLabelLeft, y - 8, plot.left() - valueLabelLeft - 5, 16), Qt::AlignRight | Qt::AlignVCenter,
-                             QString::number(view.value.low + ratio * view.value.span(), 'g', 5));
+                             zero ? QStringLiteral("0") : QString::number(value, 'g', 5));
         }
         if (separate) {
             painter.setPen(waveformChannelColor(lane, colors));

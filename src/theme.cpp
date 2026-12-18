@@ -60,8 +60,8 @@ QString workspaceStyle(const ThemeColors &colors)
         QScrollArea#inspectorScroll, QWidget#dockHeader, QWidget#workspaceHeader, QToolBar#projectToolbar, QStatusBar {
             background: @surface;
         }
-        QMainWindow::separator { background: @border; width: 1px; height: 1px; }
-        QMainWindow::separator:hover { background: @accent; width: 1px; height: 1px; }
+        QMainWindow::separator { background: @surface; border-right: 1px solid @border; width: 4px; height: 4px; }
+        QMainWindow::separator:hover { background: @accent; }
         QMenuBar#workspaceMenu { background: @surface; padding: 3px 9px 1px; color: @text; }
         QMenuBar#workspaceMenu::item { background: transparent; border-radius: 5px; padding: 5px 9px; }
         QMenuBar#workspaceMenu::item:selected { background: @hover; }
@@ -93,11 +93,12 @@ QString workspaceStyle(const ThemeColors &colors)
         QPushButton { background: @card; border-color: @border; padding: 5px 9px; min-height: 19px; }
         QPushButton#followRecording:checked { background: @selection; color: @accent; border-color: @accent; }
         QPushButton#followRecording:checked:hover { color: @accentHover; border-color: @accentHover; }
-        QPushButton#serialToggle[portOpen="false"], QPushButton#cameraToggle[portOpen="false"],
+        QPushButton#serialToggle[portOpen="false"]:enabled, QPushButton#cameraToggle[portOpen="false"],
+        QPushButton#webApiToggle[portOpen="false"],
         QPushButton#openMvApply:enabled, QPushButton#applyTextTemplate:enabled { background: @accent; color: @onAccent; border-color: @accent; }
-        QPushButton#serialToggle[portOpen="false"]:hover, QPushButton#cameraToggle[portOpen="false"]:hover,
+        QPushButton#webApiToggle[portOpen="false"]:hover, QPushButton#serialToggle[portOpen="false"]:enabled:hover, QPushButton#cameraToggle[portOpen="false"]:hover,
         QPushButton#openMvApply:enabled:hover, QPushButton#applyTextTemplate:enabled:hover { background: @accentHover; }
-        QPushButton#serialToggle[portOpen="false"]:focus, QPushButton#cameraToggle[portOpen="false"]:focus,
+        QPushButton#webApiToggle[portOpen="false"]:focus, QPushButton#serialToggle[portOpen="false"]:enabled:focus, QPushButton#cameraToggle[portOpen="false"]:focus,
         QPushButton#openMvApply:enabled:focus, QPushButton#applyTextTemplate:enabled:focus { border-color: @onAccent; }
         QPushButton:disabled, QLineEdit:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
             color: @disabled; background: @surface;
@@ -105,17 +106,23 @@ QString workspaceStyle(const ThemeColors &colors)
         QLabel#dockTitle { color: @text; font-weight: 600; }
         QLabel#secondaryLabel, QLabel#recorderStatus { color: @muted; }
         QListWidget#moduleLibrary { background: transparent; border: 0; padding: 0; outline: 0; }
-        QListWidget#moduleLibrary::item { color: @text; padding-left: 8px; border: 1px solid transparent; border-radius: 6px; }
+        QListWidget#moduleLibrary::item { color: @text; padding-left: 4px; border: 1px solid transparent; border-radius: 6px; }
+        QListWidget#moduleLibrary::item:disabled { color: @disabled; }
+        QToolButton#addModule { background: transparent; border: none; border-radius: 5px; }
+        QToolButton#addModule:hover { background: @selection; }
+        QToolButton#addModule:pressed { background: @border; }
         QListWidget#moduleLibrary::item:hover { background: @hover; }
         QListWidget#moduleLibrary::item:selected { background: @selection; }
         QListWidget#moduleLibrary::item:focus { border: 1px solid @accent; }
         QLineEdit, QDoubleSpinBox, QComboBox {
             background: @card; color: @text; border: 1px solid @border; border-radius: 5px; padding: 4px 6px;
         }
-        QComboBox { border-radius: 7px; padding: 4px 8px; min-height: 18px; combobox-popup: 0; }
+        QComboBox { border-radius: 6px; padding: 4px 6px; min-height: 18px; combobox-popup: 0; }
+        QComboBox#rxFormat, QComboBox#txFormat, QComboBox#lineEnding { padding: 4px 2px; }
+        QComboBox#rxFormat::drop-down, QComboBox#txFormat::drop-down, QComboBox#lineEnding::drop-down { width: 17px; }
         QComboBox:enabled:focus, QComboBox:enabled:on { border-color: @accent; }
         QComboBox::drop-down {
-            subcontrol-origin: padding; subcontrol-position: top right; width: 28px;
+            subcontrol-origin: padding; subcontrol-position: top right; width: 22px;
             background: transparent; border: 0;
         }
         QComboBox[workspaceChevron="true"]::down-arrow { image: none; width: 0; height: 0; }
@@ -152,6 +159,14 @@ QString workspaceStyle(const ThemeColors &colors)
         QPlainTextEdit#serialPreview:focus, QPlainTextEdit#serialInput:focus,
         QPlainTextEdit#textTemplateInput:focus, QPlainTextEdit#textDisplayPreview:focus { border-color: @accent; }
         QComboBox QLineEdit { border: 0; padding: 0; }
+        QLabel#routeError { color: @error; }
+        QTableWidget#webApiRoutes { background: @card; border: 1px solid @border; selection-background-color: @selection;
+            selection-color: @text; color: @text; gridline-color: @border; }
+        QTableWidget#webApiRoutes QHeaderView::section { background: @surface; color: @muted; border: 0;
+            border-bottom: 1px solid @border; padding: 6px; }
+        QTableWidget#webApiRoutes QComboBox { border: 1px solid transparent; border-radius: 3px; }
+        QTableWidget#webApiRoutes QComboBox:hover { background: @hover; }
+        QTableWidget#webApiRoutes QComboBox:focus { border-color: @accent; }
         QStatusBar { border-top: 1px solid @border; }
         QStatusBar::item { border: 0; }
         QStatusBar QLabel { color: @muted; padding: 4px 8px; }
@@ -174,6 +189,33 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
         p.drawPolyline(QPolygonF(points));
     };
     switch (symbol) {
+    case WorkspaceIcon::Add:
+        p.drawLine(QPointF(4, 9), QPointF(14, 9));
+        p.drawLine(QPointF(9, 4), QPointF(9, 14));
+        break;
+    case WorkspaceIcon::Settings:
+        for (int i = 0; i < 3; ++i) {
+            const qreal x = i == 1 ? 12 : 6;
+            const qreal y = 4 + 5 * i;
+            p.drawLine(QPointF(2, y), QPointF(x - 1.6, y));
+            p.drawEllipse(QPointF(x, y), 1.6, 1.6);
+            p.drawLine(QPointF(x + 1.6, y), QPointF(16, y));
+        }
+        break;
+    case WorkspaceIcon::WebApi:
+        p.drawEllipse(QPointF(9, 9), 7, 7);
+        p.drawEllipse(QPointF(9, 9), 3, 7);
+        p.drawLine(QPointF(2, 9), QPointF(16, 9));
+        break;
+    case WorkspaceIcon::Module:
+        p.drawRoundedRect(QRectF(3, 3, 12, 12), 2, 2);
+        p.drawLine(QPointF(3, 7), QPointF(15, 7));
+        p.drawPoint(QPointF(6, 11));
+        break;
+    case WorkspaceIcon::Template:
+        polyline({{7, 3}, {5, 3}, {5, 7}, {3, 9}, {5, 11}, {5, 15}, {7, 15}});
+        polyline({{11, 3}, {13, 3}, {13, 7}, {15, 9}, {13, 11}, {13, 15}, {11, 15}});
+        break;
     case WorkspaceIcon::New:
         polyline({{10, 2}, {4, 2}, {4, 15}, {14, 15}, {14, 6}, {10, 2}, {10, 6}, {14, 6}});
         break;

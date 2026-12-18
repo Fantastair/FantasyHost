@@ -1,7 +1,10 @@
 #include "canvas.h"
 #include "filter.h"
+#include "runner.h"
 
 #include <QApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QKeyEvent>
 #include <QTemporaryDir>
 #include <QtEndian>
@@ -148,6 +151,108 @@ void testScopeInput()
           "text frame validation");
 }
 
+void testDynamicPorts()
+{
+    Graph graph;
+    const auto serial = graph.addNode("serial", {});
+    const auto filter = graph.addNode("filter", {});
+    const auto scope = graph.addNode("scope", {});
+    graph.setParameter(filter, "processType", "stream");
+    graph.setParameter(filter, "inputLayout", "ports");
+    QString error;
+    const auto incoming = graph.connect({serial, "out"}, {filter, "ch1"}, nullptr, error);
+    const auto outgoing = graph.connect({filter, "ch1"}, {scope, "ch1"}, nullptr, error);
+    check(!incoming.isNull() && !outgoing.isNull(), "stream wiring failed");
+    QList<QUuid> removed;
+    graph.setParameter(filter, "channels", 1, &removed);
+    check(removed.isEmpty() && graph.connections().size() == 2, "compatible CH1 wiring lost");
+    graph.setParameter(filter, "processType", "waveform", &removed);
+    check(removed.contains(incoming) && removed.contains(outgoing) && graph.connections().isEmpty(),
+          "changing CH1 type left invalid wiring");
+    Graph loaded;
+    check(Graph::fromJson(graph.selectionJson(graph.nodes().keys()), loaded, error), "cannot reload changed filter");
+}
+
+void testGraphValidation()
+{
+    Graph graph;
+    QString error;
+    const auto a = graph.addNode("serial", {});
+    const auto b = graph.addNode("serial", {100, 0});
+    const auto c = graph.addNode("serial", {200, 0});
+    const auto file = graph.addNode("file", {});
+    const auto otherFile = graph.addNode("file", {});
+    const auto recorder = graph.addNode("recorder", {});
+    graph.setParameter(recorder, "channels", 2);
+    const auto wire = [&](Endpoint from, Endpoint to) {
+        check(!graph.connect(from, to, nullptr, error).isNull(), "valid wire rejected");
+    };
+    wire({a, "out"}, {b, "in"});
+    wire({b, "out"}, {c, "in"});
+    wire({file, "read"}, {recorder, "ch1"});
+    wire({recorder, "fileDestination"}, {file, "write"});
+    const auto data = graph.selectionJson(graph.nodes().keys());
+    Graph loaded;
+    check(Graph::fromJson(data, loaded, error) && loaded.connections().size() == 4, "file binding treated as a cycle");
+    const auto reject = [&](Endpoint from, Endpoint to) {
+        check(!graph.connectionError(from, to, false).isEmpty(), "invalid interactive wire accepted");
+        auto object = QJsonDocument::fromJson(data).object();
+        auto edges = object.value("connections").toArray();
+        edges.append(QJsonObject{{"id", QUuid::createUuid().toString()},
+                                 {"from", QJsonObject{{"node", from.node.toString()}, {"port", from.port}}},
+                                 {"to", QJsonObject{{"node", to.node.toString()}, {"port", to.port}}}});
+        object.insert("connections", edges);
+        check(!Graph::fromJson(QJsonDocument(object).toJson(), loaded, error)
+              && loaded.node(a) && loaded.connections().size() == 4, "invalid file accepted or replaced live graph");
+    };
+    reject({c, "out"}, {a, "in"});
+    reject({a, "out"}, {c, "in"});
+    reject({c, "out"}, {recorder, "ch2"});
+    reject({recorder, "fileDestination"}, {otherFile, "write"});
+    reject({QUuid::createUuid(), "out"}, {a, "in"});
+
+    Graph selection;
+    check(selection.paste(graph.selectionJson({a, b, b}), {Graph::nodePositionLimit, 0}, nullptr, error),
+          "paste at canvas boundary");
+    check(selection.nodes().size() == 2 && selection.connections().size() == 1
+          && std::abs(selection.nodes().first().position.x() - selection.nodes().last().position.x()) == 100,
+          "paste changed spacing or retained external connections");
+    check(selection.insertGraph(selection, {}, nullptr, error) && selection.nodes().size() == 4
+          && selection.connections().size() == 2, "self-insertion failed");
+}
+
+void testWaveformRouting()
+{
+    Graph graph;
+    const auto recorder = graph.addNode("recorder", {});
+    const auto bundle = graph.addNode("spectrum", {});
+    const auto single = graph.addNode("spectrum", {});
+    graph.setParameter(recorder, "channels", 2);
+    graph.setParameter(recorder, "viewportOutput", "both");
+    QString error;
+    check(!graph.connect({recorder, "viewport"}, {bundle, "waveform"}, nullptr, error).isNull()
+          && !graph.connect({recorder, "ch2"}, {single, "waveform"}, nullptr, error).isNull(), "waveform wiring");
+
+    QHash<QUuid, SpectrumFrame> frames;
+    GraphRunner runner;
+    QObject::connect(&runner, &GraphRunner::spectrumReceived, [&](const QUuid &id, const SpectrumFrame &frame) {
+        frames.insert(id, frame);
+    });
+    runner.sync(graph);
+    graph.addNode("control", {});
+    runner.sync(graph);
+    QList<QPointF> samples;
+    for (int i = 0; i < 16; ++i)
+        samples.append({i / 16.0, double(i % 3)});
+    runner.publishWaveform(recorder, WaveformViewport::fromSamples({}, {samples, samples}));
+    check(frames[bundle].traces.size() == 2 && frames[single].traces.size() == 1
+          && frames[single].traces.first().channel == 1, "waveform channel routing changed");
+    graph.removeNode(recorder);
+    runner.sync(graph);
+    check(!runner.hasWaveformReceivers(recorder) && frames[bundle].traces.isEmpty()
+          && frames[single].traces.isEmpty(), "removed source retained a spectrum");
+}
+
 void testProjectAndCanvas()
 {
     QTemporaryDir dir;
@@ -181,8 +286,14 @@ void testProjectAndCanvas()
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    check(formatSerialOutput({}, true).isEmpty(), "empty HEX preview");
+    check(formatSerialOutput(QByteArray::fromHex("000102030405060708090a0b0c0d0e0fff"), true)
+              == "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\nFF", "HEX preview line breaks");
     testStream();
     testFirImpulse();
     testScopeInput();
+    testDynamicPorts();
+    testGraphValidation();
+    testWaveformRouting();
     testProjectAndCanvas();
 }

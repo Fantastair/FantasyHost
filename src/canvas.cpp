@@ -27,6 +27,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QStyleOptionGraphicsItem>
 #include <QTextLayout>
 #include <QThread>
@@ -59,6 +60,7 @@ constexpr qreal portSpacing = 18;
 constexpr qreal chartTop = 47;
 constexpr qreal recorderChartTop = 73;
 constexpr qreal minimumZoom = 0.000015;
+constexpr qreal detailZoom = 0.12;
 constexpr qreal cardRadius = 10;
 constexpr qreal scopeFooter = 56;
 constexpr qreal textPaddingX = 14;
@@ -229,7 +231,7 @@ public:
             setFlag(ItemIsFocusable);
         }
         if (definition.id != fileModuleType)
-            setToolTip(resizable() ? definition.description + " 拖动右下角可调整大小。" : definition.description);
+            setToolTip(definition.description);
         setPos(node.position);
     }
 
@@ -256,6 +258,7 @@ public:
     {
         if (dimensions != size) {
             prepareGeometryChange();
+            hitShape.clear();
             dimensions = size;
             update();
         }
@@ -263,25 +266,30 @@ public:
 
     void resizeCard(QSizeF size)
     {
+        const bool reflow = dimensions.width() != size.width();
         setCardSize(size);
         if (recording)
-            refreshRecordingFrame();
+            invalidateRecordingFrame();
         if (definition.displaysPlainText) {
             textSizePinned = true;
-            layoutDisplayText();
+            if (reflow)
+                layoutDisplayText();
+            else
+                textScroll = std::min(textScroll, textScrollLimit());
         }
     }
 
     QPainterPath shape() const override
     {
-        QPainterPath path;
-        path.addRoundedRect(card(), cardRadius, cardRadius);
-        for (bool output : {false, true}) {
-            for (const PortDefinition &port : ports(output))
-                path.addEllipse(portPosition(output, port.id), 9, 9);
+        if (hitShape.isEmpty()) {
+            hitShape.addRoundedRect(card(), cardRadius, cardRadius);
+            for (bool output : {false, true}) {
+                for (qsizetype index = 0; index < ports(output).size(); ++index)
+                    hitShape.addEllipse(portPosition(output, index), 9, 9);
+            }
+            hitShape.setFillRule(Qt::WindingFill);
         }
-        path.setFillRule(Qt::WindingFill);
-        return path;
+        return hitShape;
     }
 
     const QList<PortDefinition> &ports(bool output) const { return output ? outputPorts : inputPorts; }
@@ -295,28 +303,54 @@ public:
         return nullptr;
     }
 
-    QPointF portPosition(bool output, const QString &id) const
+    QPointF portPosition(bool output, const QString &id, DataType *type = nullptr) const
     {
         const auto &list = ports(output);
         for (qsizetype index = 0; index < list.size(); ++index) {
             if (list.at(index).id == id) {
-                qreal y = (definition.displaysText ? textPortTop : portTop) + portSpacing * index;
-                if (definition.displaysPlainText)
-                    y = textPortTop;
-                if (definition.displaysImage)
-                    y = dimensions.height() / 2;
-                if (output && isConsole())
-                    y = 20;
-                if (output && recording) {
-                    if (id == waveformViewportPort)
-                        y = 20;
-                    else if (id != fileDestinationPort)
-                        y = portTop + portSpacing * (channelPortIndex(id) + 1);
-                }
-                return {output ? dimensions.width() : 0, y};
+                if (type)
+                    *type = list.at(index).type;
+                return portPosition(output, index);
             }
         }
         return {};
+    }
+
+    QPointF portPosition(bool output, qsizetype index) const
+    {
+        qreal y = (definition.displaysText ? textPortTop : portTop) + portSpacing * index;
+        if (definition.displaysPlainText)
+            y = textPortTop;
+        if (definition.displaysImage)
+            y = dimensions.height() / 2;
+        if (output && isConsole())
+            y = 20;
+        if (output && recording) {
+            const auto &id = outputPorts.at(index).id;
+            if (id == waveformViewportPort)
+                y = 20;
+            else if (id != fileDestinationPort)
+                y = portTop + portSpacing * (channelPortIndex(id) + 1);
+        }
+        return {output ? dimensions.width() : 0, y};
+    }
+
+    const PortDefinition *nearbyPort(bool output, QPointF position, qreal radius) const
+    {
+        if (std::abs(position.x() - (output ? dimensions.width() : 0)) > radius)
+            return nullptr;
+        const auto &list = ports(output);
+        const PortDefinition *nearest = nullptr;
+        qreal best = radius * radius;
+        for (qsizetype i = 0; i < list.size(); ++i) {
+            const QPointF offset = position - portPosition(output, i);
+            const qreal distance = QPointF::dotProduct(offset, offset);
+            if (distance <= best) {
+                nearest = &list.at(i);
+                best = distance;
+            }
+        }
+        return nearest;
     }
 
     void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
@@ -326,7 +360,7 @@ public:
         const qreal cardWidth = dimensions.width();
         const bool minimalPreview = definition.displaysImage || definition.displaysPlainText;
         const qreal zoom = QStyleOptionGraphicsItem::levelOfDetailFromTransform(painter->worldTransform());
-        if (zoom < 0.12) {
+        if (zoom < detailZoom) {
             painter->fillRect(frame, failed ? colors.error : isSelected() ? colors.accent : colors.muted);
             return;
         }
@@ -362,8 +396,10 @@ public:
         font.setWeight(QFont::Normal);
         painter->setFont(font);
         for (bool output : {false, true}) {
-            for (const PortDefinition &port : ports(output)) {
-                const QPointF position = portPosition(output, port.id);
+            const auto &list = ports(output);
+            for (qsizetype index = 0; index < list.size(); ++index) {
+                const PortDefinition &port = list.at(index);
+                const QPointF position = portPosition(output, index);
                 painter->setPen(QPen(colors.canvas, 2));
                 painter->setBrush(portColor(port.type, colors, port.id));
                 const qreal radius = definition.displaysText || minimalPreview ? 4.5 : 5.5;
@@ -386,9 +422,15 @@ public:
 
         if (capture)
             paintPlot(*painter);
-        else if (recording)
-            paintWaveform(*painter, recordingChart(), recordingFrame, recordingLayout, colors, recordingHover);
-        else if (definition.displaysSpectrum)
+        else if (recording) {
+            // Reading samples from disk is only needed for a visible, detailed chart.
+            const QRectF chart = recordingChart();
+            if (!recordingFrame) {
+                const int columns = std::max(1, qRound(waveformPlotRect(chart, recordingLanes()).width()));
+                recordingFrame = waveformFrame(*recording, recordingView, recordingChannels(), columns);
+            }
+            paintWaveform(*painter, chart, *recordingFrame, recordingLayout, colors, recordingHover);
+        } else if (definition.displaysSpectrum)
             paintSpectrum(*painter, recordingChart(), spectrum, colors);
         else if (definition.displaysImage)
             paintImage(*painter);
@@ -438,6 +480,7 @@ public:
         const bool changed = nextPorts != inputPorts || nextOutputs != outputPorts;
         if (changed) {
             prepareGeometryChange();
+            hitShape.clear();
             inputPorts = nextPorts;
             outputPorts = nextOutputs;
         }
@@ -493,7 +536,14 @@ public:
         }
     }
 
-    void setStatus(const QString &status) { pendingStatus = status; }
+    bool setStatus(const QString &status)
+    {
+        if (shownStatus == status || capture || recording || definition.displaysSpectrum || definition.displaysText
+            || isConsole() || picker || definition.id == fileModuleType)
+            return false;
+        shownStatus = status;
+        return (!definition.displaysPlainText || shownText.isEmpty()) && (!definition.displaysImage || image.isNull());
+    }
     const QString &displayText() const { return pendingText; }
     void setDisplayText(const QString &text) { pendingText = text; }
     bool scrollPlainText(const QPointF &position, qreal steps)
@@ -510,6 +560,8 @@ public:
 
     void setControlState(ControlState state)
     {
+        if (consoleState == state)
+            return;
         consoleState = state;
         if (keyboardControl == ControlAction::PauseResume && !controlCommandFor(*keyboardControl, state))
             keyboardControl = ControlAction::RunStop;
@@ -528,10 +580,25 @@ public:
         return {};
     }
 
-    void presentValues()
+    Qt::CursorShape cursorAt(QPointF position, WaveformHit hit) const
     {
-        shownStatus = pendingStatus;
-        if (shownText != pendingText) {
+        if (onResizeGrip(position))
+            return Qt::SizeFDiagCursor;
+        if (nearbyPort(false, position, 9) || nearbyPort(true, position, 9))
+            return Qt::CrossCursor;
+        if (const auto action = controlAt(position))
+            return controlCommandFor(*action, consoleState) ? Qt::PointingHandCursor : Qt::ArrowCursor;
+        if (colorModelAt(position) || colorControlAt(position))
+            return Qt::PointingHandCursor;
+        if (hit.isAxis())
+            return hit.region == WaveformRegion::TimeAxis ? Qt::SizeHorCursor : Qt::SizeVerCursor;
+        return Qt::ArrowCursor;
+    }
+
+    bool presentValues()
+    {
+        const bool textChanged = shownText != pendingText;
+        if (textChanged) {
             if (definition.displaysPlainText && !pendingText.startsWith(shownText))
                 textScroll = 0;
             shownText = pendingText;
@@ -542,8 +609,9 @@ public:
         if (capture && !paused)
             shownScope = capture->frame();
         if (recording)
-            refreshRecordingFrame();
+            invalidateRecordingFrame();
         update();
+        return textChanged;
     }
 
     QUuid id;
@@ -634,7 +702,7 @@ public:
         if (recording) {
             setRecordingFollowing(false);
             recordingView = recordingLimits = recording->bounds();
-            refreshRecordingFrame();
+            invalidateRecordingFrame();
             update();
         }
     }
@@ -659,7 +727,7 @@ public:
         recordingView = recordingLimits;
         liveTimeSpan = std::max(initialRecordingSpan, recordingView.time.span());
         followLatest = true;
-        refreshRecordingFrame();
+        invalidateRecordingFrame();
         update();
     }
 
@@ -856,7 +924,7 @@ private:
         if (!picker)
             return false;
         const auto views = scene()->views();
-        return views.isEmpty() || views.first()->transform().m11() >= 0.12;
+        return views.isEmpty() || views.first()->transform().m11() >= detailZoom;
     }
 
     void setScreenButtonHovered(bool hovered)
@@ -1020,7 +1088,7 @@ private:
         if (!isConsole())
             return std::nullopt;
         const auto views = scene()->views();
-        if (!views.isEmpty() && views.first()->transform().m11() < 0.12)
+        if (!views.isEmpty() && views.first()->transform().m11() < detailZoom)
             return std::nullopt;
         if (controlButton(ControlAction::RunStop).contains(position))
             return ControlAction::RunStop;
@@ -1088,22 +1156,25 @@ private:
             }
 #endif
         }
-        setToolTip(path.isEmpty() ? "拖入文件或双击选择绑定路径。"
-                                  : QString("绑定路径\n%1\n双击更换").arg(QDir::toNativeSeparators(path)));
+        setToolTip(path.isEmpty() ? "拖入文件或双击选择" : QDir::toNativeSeparators(path));
     }
 
     void paintFile(QPainter &painter) const
     {
         const bool bound = !boundFile.isEmpty();
         const QRectF panel = card().adjusted(14, 76, -14, -12);
-        const QRectF preview(panel.left() + 7, panel.top() + 7, 52, 51);
         painter.setBrush(colors.plot);
         painter.setPen(QPen(colors.border, 1, bound ? Qt::SolidLine : Qt::DashLine));
         painter.drawRoundedRect(panel, 6, 6);
+        if (!bound) {
+            paintWorkspaceIcon(painter, WorkspaceIcon::File, QRectF(panel.center() - QPointF(14, 14), QSizeF(28, 28)),
+                               colors.disabled);
+            return;
+        }
+        const QRectF preview(panel.left() + 7, panel.top() + 7, 52, 51);
         if (image.isNull()) {
             paintWorkspaceIcon(painter, WorkspaceIcon::File,
-                               QRectF(preview.center() - QPointF(13, 13), QSizeF(26, 26)),
-                               bound ? colors.text : colors.muted);
+                               QRectF(preview.center() - QPointF(13, 13), QSizeF(26, 26)), colors.muted);
         } else {
             const QSizeF size = QSizeF(image.size()).scaled(preview.size(), Qt::KeepAspectRatio);
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -1116,22 +1187,15 @@ private:
         font.setWeight(QFont::DemiBold);
         painter.setFont(font);
         painter.setPen(colors.text);
-        const QString name = bound ? fileDisplayName(boundFile) : QString("未绑定文件");
-        painter.drawText(QRectF(left, panel.top() + 12, width, 19), Qt::AlignVCenter,
-                         painter.fontMetrics().elidedText(name, Qt::ElideMiddle, width));
-        font.setWeight(QFont::Normal);
-        painter.setFont(font);
-        painter.setPen(colors.muted);
-        const QString details = bound ? "已绑定" : "拖入文件或双击选择";
-        painter.drawText(QRectF(left, panel.top() + 33, width, 19), Qt::AlignVCenter,
-                         painter.fontMetrics().elidedText(details, Qt::ElideRight, width));
+        painter.drawText(QRectF(left, panel.top(), width, panel.height()), Qt::AlignVCenter,
+                         painter.fontMetrics().elidedText(fileDisplayName(boundFile), Qt::ElideMiddle, width));
     }
 
     void paintImage(QPainter &painter) const
     {
         const QRectF preview = card().adjusted(11, 11, -11, -11);
         if (image.isNull()) {
-            paintPreviewStatus(painter, preview, "等待图像");
+            paintPreviewStatus(painter, preview, WorkspaceIcon::Image);
             return;
         }
         const QSizeF size = QSizeF(image.size()).scaled(preview.size(), Qt::KeepAspectRatio);
@@ -1142,11 +1206,17 @@ private:
         painter.restore();
     }
 
-    void paintPreviewStatus(QPainter &painter, const QRectF &preview, const QString &waiting) const
+    void paintPreviewStatus(QPainter &painter, const QRectF &preview, WorkspaceIcon icon) const
     {
-        const QString status = shownStatus.isEmpty() || shownStatus == "等待输入" ? waiting : shownStatus;
+        if (shownStatus.isEmpty() || shownStatus == QStringLiteral("等待输入")) {
+            const qreal size = icon == WorkspaceIcon::Image ? 36 : 22;
+            painter.setBrush(Qt::NoBrush);
+            paintWorkspaceIcon(painter, icon, QRectF(preview.center() - QPointF(size / 2, size / 2), QSizeF(size, size)),
+                               colors.disabled);
+            return;
+        }
         painter.setPen(colors.muted);
-        painter.drawText(preview, Qt::AlignCenter, painter.fontMetrics().elidedText(status, Qt::ElideRight, preview.width()));
+        painter.drawText(preview, Qt::AlignCenter, painter.fontMetrics().elidedText(shownStatus, Qt::ElideRight, preview.width()));
     }
 
     QRectF textPreview() const { return card().adjusted(15, textPreviewPaddingY, -15, -textPreviewPaddingY); }
@@ -1156,7 +1226,7 @@ private:
     {
         const QRectF preview = textPreview();
         if (shownText.isEmpty()) {
-            paintPreviewStatus(painter, preview, "等待文本");
+            paintPreviewStatus(painter, preview, WorkspaceIcon::Text);
             return;
         }
         painter.setPen(colors.text);
@@ -1203,7 +1273,7 @@ private:
     {
         if (recordingView == previous)
             return false;
-        refreshRecordingFrame();
+        invalidateRecordingFrame();
         update();
         return true;
     }
@@ -1227,11 +1297,10 @@ private:
         recordingLimits = next;
     }
 
-    void refreshRecordingFrame()
+    void invalidateRecordingFrame()
     {
         refreshRecordingBounds();
-        recordingFrame = waveformFrame(*recording, recordingView, recordingChannels(),
-                                       std::max(1, qRound(waveformPlotRect(recordingChart(), recordingLanes()).width())));
+        recordingFrame.reset();
     }
 
     void layoutDisplayText()
@@ -1352,13 +1421,14 @@ private:
     std::optional<ControlAction> keyboardControl;
     std::optional<ColorPickerState> picker;
     QSizeF dimensions;
+    mutable QPainterPath hitShape;
     std::unique_ptr<ScopeCapture> capture;
     std::unique_ptr<WaveformRecording> recording;
     WaveformView recordingView;
     WaveformView recordingLimits;
     bool followLatest = true;
     double liveTimeSpan = initialRecordingSpan;
-    WaveformFrame recordingFrame;
+    std::optional<WaveformFrame> recordingFrame;
     WaveformLayout recordingLayout = WaveformLayout::Overlay;
     WaveformHover recordingHover;
     SpectrumFrame spectrum;
@@ -1369,7 +1439,6 @@ private:
 #endif
     int recordingRate = 1000;
     int configuredChannels = 1;
-    QString pendingStatus;
     QString shownStatus;
     QString pendingText;
     QString shownText;
@@ -1386,8 +1455,7 @@ public:
     static constexpr int Type = UserType + 2;
 
     EdgeItem(const Connection &edge, NodeItem &source, NodeItem &target, const ThemeColors &colors)
-        : id(edge.id), link(edge), from(source), to(target),
-          dataType(source.port(true, link.from.port)->type), colors(colors)
+        : id(edge.id), link(edge), from(source), to(target), colors(colors)
     {
         setFlag(ItemIsSelectable);
         setZValue(-1);
@@ -1397,10 +1465,23 @@ public:
 
     int type() const override { return Type; }
 
+    QPainterPath shape() const override
+    {
+        // QGraphicsPathItem also tests the fill between an open curve and its chord.
+        if (stroke.isEmpty())
+            stroke = QPainterPathStroker(pen()).createStroke(path());
+        return stroke;
+    }
+
     void updatePath()
     {
-        setPath(wirePath(from.mapToScene(from.portPosition(true, link.from.port)),
+        const auto previous = dataType;
+        setPath(wirePath(from.mapToScene(from.portPosition(true, link.from.port, &dataType)),
                          to.mapToScene(to.portPosition(false, link.to.port))));
+        stroke.clear();
+        // A dynamic output may change color without moving or losing the connection.
+        if (previous != dataType)
+            update();
     }
 
     void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
@@ -1416,8 +1497,9 @@ public:
     Connection link;
     NodeItem &from;
     NodeItem &to;
-    DataType dataType;
+    DataType dataType = DataType::Bytes;
     const ThemeColors &colors;
+    mutable QPainterPath stroke;
 };
 
 Canvas::Canvas(Graph &graph, QWidget *parent)
@@ -1465,11 +1547,9 @@ Canvas::~Canvas()
 
 void Canvas::rebuild()
 {
-    cancelWire();
+    resetGestures();
     clearFileDrop();
-    resizingNode = QUuid{};
-    waveformDrag.reset();
-    hoveredWaveform = QUuid{};
+    repaintTimer.stop();
     changedViewports.clear();
     for (QThread *thread : std::as_const(csvLoadThreads))
         thread->requestInterruption();
@@ -1510,7 +1590,7 @@ void Canvas::setOpenGLViewport(bool enabled, bool announceRenderer)
         }
     }
     const QPointF center = mapToScene(viewport()->rect().center());
-    cancelWire();
+    resetGestures();
     clearFileDrop();
     setViewportUpdateMode(enabled ? FullViewportUpdate : BoundingRectViewportUpdate);
     if (enabled) {
@@ -1537,12 +1617,53 @@ void Canvas::addModule(const QString &type)
     if (!definition)
         return;
     const QSizeF size = cardSize(*definition, moduleDefaultParameters(*definition));
-    QPointF position = mapToScene(viewport()->rect().center()) - QPointF(size.width() / 2, size.height() / 2);
-    const int direction = position.y() >= 0 ? -1 : 1;
-    while (std::any_of(nodes.cbegin(), nodes.cend(), [position, size](const NodeItem *node) {
-        return QRectF(position, size).adjusted(-20, -20, 20, 20).intersects(node->sceneBoundingRect());
-    })) {
-        position.ry() += direction * (size.height() + 34);
+    const QRectF visible = mapToScene(viewport()->rect()).boundingRect();
+    QPointF position = visible.center() - QPointF(size.width() / 2, size.height() / 2);
+    const auto collision = [this, size](QPointF point) -> NodeItem * {
+        const QRectF area = QRectF(point, size).adjusted(-20, -20, 20, 20);
+        for (auto *item : workspace->items(area, Qt::IntersectsItemBoundingRect)) {
+            if (auto *node = qgraphicsitem_cast<NodeItem *>(item))
+                return node;
+        }
+        return nullptr;
+    };
+    if (NodeItem *center = collision(position)) {
+        // Prefer open space around the last card before scrolling the workspace.
+        NodeItem *anchor = nodes.value(selectedNode());
+        if (!anchor || !visible.intersects(anchor->sceneBoundingRect()))
+            anchor = center;
+        const QRectF card = anchor->mapRectToScene(anchor->card());
+        const qreal left = card.left() - size.width() - 44;
+        const qreal right = card.right() + 44;
+        const qreal top = card.top() - size.height() - 32;
+        const qreal bottom = card.bottom() + 32;
+        const qreal margin = 28 / transform().m11();
+        const QRectF room = visible.adjusted(12 + margin, 5 + margin, -12 - margin, -7 - margin);
+        std::optional<QPointF> nearest;
+        qreal leastScroll = 0;
+        for (QPointF next : {QPointF(right, card.top()), QPointF(left, card.top()),
+                            QPointF(card.left(), bottom), QPointF(card.left(), top),
+                            QPointF(right, bottom), QPointF(left, bottom), QPointF(right, top), QPointF(left, top),
+                            room.topLeft(), room.topRight() - QPointF(size.width(), 0),
+                            room.bottomLeft() - QPointF(0, size.height()), room.bottomRight() - QPointF(size.width(), size.height())}) {
+            const auto extent = room.united(QRectF(next, size));
+            const qreal scroll = extent.width() - room.width() + extent.height() - room.height();
+            if ((!nearest || scroll < leastScroll) && !collision(next)) {
+                nearest = next;
+                leastScroll = scroll;
+                if (scroll == 0)
+                    break;
+            }
+        }
+        if (nearest) {
+            addModuleAt(type, *nearest);
+            return;
+        }
+        const bool upwards = position.y() > 0;
+        while (NodeItem *node = collision(position)) {
+            const QRectF blocker = node->sceneBoundingRect();
+            position.setY(upwards ? blocker.top() - size.height() - 25 : blocker.bottom() + 25);
+        }
     }
     addModuleAt(type, position);
 }
@@ -1584,11 +1705,14 @@ void Canvas::addInsertedNodes(const QList<QUuid> &nodeIds)
             addEdgeItem(edge);
     }
     Q_EMIT topologyChanged();
+    QSignalBlocker selection(workspace);
     workspace->clearSelection();
     for (const QUuid &id : nodeIds) {
         if (NodeItem *item = nodes.value(id))
             item->setSelected(true);
     }
+    selection.unblock();
+    Q_EMIT selectionChanged();
     if (NodeItem *first = nodes.value(nodeIds.first()))
         ensureVisible(first, 32, 32);
     Q_EMIT graphChanged();
@@ -1706,19 +1830,17 @@ void Canvas::removeSelection()
     for (QGraphicsItem *item : workspace->selectedItems()) {
         if (auto *node = qgraphicsitem_cast<NodeItem *>(item)) {
             selectedNodes.insert(node->id);
-            const auto linked = incidentEdges.values(node->id);
-            selectedEdges.unite(QSet<QUuid>(linked.cbegin(), linked.cend()));
+            const auto linked = incidentEdges.equal_range(node->id);
+            for (auto edge = linked.first; edge != linked.second; ++edge)
+                selectedEdges.insert(edge.value());
         } else if (auto *edge = qgraphicsitem_cast<EdgeItem *>(item)) {
             selectedEdges.insert(edge->id);
         }
     }
     if (selectedNodes.isEmpty() && selectedEdges.isEmpty())
         return;
-    cancelWire();
-    if (selectedNodes.contains(resizingNode)) {
-        resizingNode = QUuid{};
-        viewport()->unsetCursor();
-    }
+    resetGestures();
+    QSignalBlocker selection(workspace);
     for (const QUuid &id : selectedEdges) {
         graph.removeConnection(id);
         removeEdgeItem(id);
@@ -1728,15 +1850,11 @@ void Canvas::removeSelection()
         dirtyNodes.remove(id);
         changedViewports.remove(id);
         cancelRecordingCsv(id);
-        if (hoveredWaveform == id)
-            hoveredWaveform = QUuid{};
-        if (waveformDrag && waveformDrag->node == id) {
-            waveformDrag.reset();
-            viewport()->unsetCursor();
-        }
         delete nodes.take(id);
     }
+    selection.unblock();
     Q_EMIT topologyChanged();
+    Q_EMIT selectionChanged();
     Q_EMIT graphChanged();
     viewport()->update();
 }
@@ -1759,13 +1877,19 @@ int Canvas::selectedConnectionCount() const
 
 void Canvas::selectNode(const QUuid &id)
 {
+    if (!id.isNull() && selectedNode() == id)
+        return;
+    QSignalBlocker selection(workspace);
     workspace->clearSelection();
     if (NodeItem *item = nodes.value(id))
         item->setSelected(true);
+    selection.unblock();
+    Q_EMIT selectionChanged();
 }
 
 void Canvas::fitGraph()
 {
+    resetGestures();
     resetTransform();
     if (nodes.isEmpty()) {
         centerOn(0, 0);
@@ -1781,18 +1905,16 @@ void Canvas::fitGraph()
 
 void Canvas::setFailedNode(const QUuid &id, bool failed)
 {
-    if (NodeItem *item = nodes.value(id)) {
+    if (NodeItem *item = nodes.value(id); item && item->failed != failed) {
         item->failed = failed;
-        item->presentValues();
+        item->update();
     }
 }
 
 void Canvas::setNodeStatus(const QUuid &id, const QString &status)
 {
-    if (NodeItem *item = nodes.value(id)) {
-        item->setStatus(status);
+    if (NodeItem *item = nodes.value(id); item && item->setStatus(status))
         scheduleRepaint(id);
-    }
 }
 
 void Canvas::setNodeDisplayText(const QUuid &id, const QString &text)
@@ -1841,7 +1963,7 @@ QString Canvas::nodeDisplayText(const QUuid &id) const
 
 void Canvas::sample(const QUuid &id, int channel, const QList<double> &values)
 {
-    if (NodeItem *item = nodes.value(id); item && !item->isPaused()) {
+    if (NodeItem *item = nodes.value(id); item && !item->isPaused() && !values.isEmpty()) {
         QString error;
         item->push(channel, values, error);
         scheduleRepaint(id);
@@ -2023,20 +2145,19 @@ void Canvas::scheduleRecordingViewport(const QUuid &id)
 
 void Canvas::flushSamples()
 {
-    for (const QUuid &id : std::as_const(dirtyNodes)) {
+    const auto pending = std::exchange(dirtyNodes, {});
+    for (const QUuid &id : pending) {
         if (NodeItem *item = nodes.value(id)) {
             const QSizeF size = item->card().size();
-            item->presentValues();
-            if (item->definition.displaysText || item->definition.displaysPlainText) {
+            if (item->presentValues()) {
                 if (size != item->card().size())
                     updateEdges(id);
                 Q_EMIT displayTextPresented(id, item->displayText());
-            }
-            if (item->definition.recordsWaveform)
+            } else if (item->definition.recordsWaveform) {
                 Q_EMIT recordingUpdated(id, item->recordingSamples());
+            }
         }
     }
-    dirtyNodes.clear();
 }
 
 void Canvas::drawBackground(QPainter *painter, const QRectF &bounds)
@@ -2085,11 +2206,18 @@ void Canvas::drawForeground(QPainter *painter, const QRectF &)
     }
     painter->resetTransform();
     if (!fileDrop) {
-        painter->setPen(colors.muted);
-        painter->drawText(viewport()->rect(), Qt::AlignCenter, "双击左侧模块、右键添加，或拖入文件");
+        painter->translate(viewport()->rect().center());
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(colors.grid, 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(Qt::NoBrush);
+        const QPointF signal[] = {{-44, 0}, {-19, 0}, {-10, -14}, {1, 18}, {10, -6}, {16, 0}, {44, 0}};
+        painter->drawPolyline(signal, std::size(signal));
+        painter->setBrush(colors.canvas);
+        painter->drawEllipse(QPointF(-44, 0), 5, 5);
+        painter->drawEllipse(QPointF(44, 0), 5, 5);
     } else {
-        const QString action = fileDrop->blocked ? "拖到空白处或文件模块"
-            : fileDrop->target.isNull() ? "松开创建文件模块" : "松开替换绑定";
+        const QString action = fileDrop->blocked ? "无法绑定"
+            : fileDrop->target.isNull() ? "添加文件" : "替换绑定";
         const int maxWidth = std::min(340, viewport()->width() - 24);
         if (maxWidth > 52) {
             const QFontMetrics metrics = painter->fontMetrics();
@@ -2263,7 +2391,7 @@ void Canvas::wheelEvent(QWheelEvent *event)
     const QPoint pixel = event->pixelDelta();
     const qreal vertical = angle.y() ? angle.y() / 120.0 : pixel.y() / 90.0;
     const qreal horizontal = angle.x() ? angle.x() / 120.0 : pixel.x() / 90.0;
-    if (!spaceHeld && !wireStart && panButton == Qt::NoButton) {
+    if (!spaceHeld && !wireStart && panButton == Qt::NoButton && transform().m11() >= detailZoom) {
         if (auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(cursor))) {
             const QPointF position = node->mapFromScene(mapToScene(cursor));
             if (!event->modifiers().testFlag(Qt::ControlModifier) && node->scrollPlainText(position, vertical)) {
@@ -2276,7 +2404,7 @@ void Canvas::wheelEvent(QWheelEvent *event)
                     ? horizontal : vertical;
                 if (steps != 0 && node->adjustRecording(hit, position, steps, event->modifiers().testFlag(Qt::ShiftModifier)))
                     scheduleRecordingViewport(node->id);
-                updateWaveformHover(cursor);
+                updateHover(cursor);
                 event->accept();
                 return;
             }
@@ -2290,30 +2418,40 @@ void Canvas::wheelEvent(QWheelEvent *event)
     const QPointF anchor = mapToScene(cursor);
     const qreal current = transform().m11();
     const qreal next = std::clamp(current * std::pow(1.16, steps), minimumZoom, 2.6);
+    if (next == current) {
+        event->accept();
+        return;
+    }
     scale(next / current, next / current);
     centerOn(mapToScene(viewport()->rect().center()) + anchor - mapToScene(cursor));
     if (wireStart)
         updateWire(cursor);
     else if (!spaceHeld && panButton == Qt::NoButton)
-        updateWaveformHover(cursor);
+        updateHover(cursor);
     Q_EMIT zoomChanged(next * 100);
     event->accept();
 }
 
 std::optional<Canvas::PortHit> Canvas::portAt(const QPoint &position) const
 {
+    const qreal zoom = transform().m11();
+    if (zoom < detailZoom)
+        return std::nullopt;
     const QPointF scenePosition = mapToScene(position);
-    for (QGraphicsItem *item : items(position)) {
+    // Widen the drop zone while wiring, without stealing clicks from a card.
+    const qreal radius = wireStart ? std::clamp(14 / zoom, 9.0, 18.0) : 9.0;
+    const QRectF nearby(scenePosition - QPointF(radius, radius), QSizeF(2 * radius, 2 * radius));
+    for (QGraphicsItem *item : workspace->items(nearby, Qt::IntersectsItemBoundingRect)) {
         auto *node = qgraphicsitem_cast<NodeItem *>(item);
         if (!node)
             continue;
+        const auto local = node->mapFromScene(scenePosition);
         for (bool output : {false, true}) {
-            for (const PortDefinition &port : node->ports(output)) {
-                if (QLineF(node->mapFromScene(scenePosition), node->portPosition(output, port.id)).length() <= 9)
-                    return PortHit{{node->id, port.id}, output};
-            }
+            if (const auto *port = node->nearbyPort(output, local, radius))
+                return PortHit{{node->id, port->id}, output};
         }
-        break;
+        if (node->card().contains(local))
+            break;
     }
     return std::nullopt;
 }
@@ -2329,15 +2467,28 @@ QString Canvas::wireError(const PortHit &target) const
 
 void Canvas::updateWire(const QPoint &position)
 {
-    const auto target = portAt(position);
+    auto target = portAt(position);
+    if (target == wireStart)
+        target.reset();
+    if (!(wireTarget == target)) {
+        wireTarget = target;
+        wireValid = target && wireError(*target).isEmpty();
+    }
     const NodeItem *item = nodes.value(wireStart->endpoint.node);
     const bool output = wireStart->output;
     const QPointF start = item->mapToScene(item->portPosition(output, wireStart->endpoint.port));
-    const QPointF end = mapToScene(position);
+    QPointF end = mapToScene(position);
+    if (target) {
+        const NodeItem *other = nodes.value(target->endpoint.node);
+        end = other->mapToScene(other->portPosition(target->output, target->endpoint.port));
+    }
     const auto *port = item->port(output, wireStart->endpoint.port);
-    const QColor color = target && !wireError(*target).isEmpty() ? colors.error : portColor(port->type, colors, port->id);
-    draftWire->setPen(QPen(color, 2, Qt::DashLine, Qt::RoundCap));
-    draftWire->setPath(output ? wirePath(start, end) : wirePath(end, start));
+    const QColor color = target && !wireValid ? colors.error : portColor(port->type, colors, port->id);
+    draftWire->setPen(QPen(color, 2, wireValid ? Qt::SolidLine : Qt::DashLine, Qt::RoundCap));
+    QPainterPath path = output ? wirePath(start, end) : wirePath(end, start);
+    if (target)
+        path.addEllipse(end, 8.5, 8.5);
+    draftWire->setPath(path);
 }
 
 void Canvas::cancelWire()
@@ -2345,6 +2496,8 @@ void Canvas::cancelWire()
     if (!wireStart)
         return;
     wireStart.reset();
+    wireTarget.reset();
+    wireValid = false;
     delete draftWire;
     draftWire = nullptr;
     viewport()->setCursor(spaceHeld ? Qt::OpenHandCursor : Qt::ArrowCursor);
@@ -2376,24 +2529,21 @@ void Canvas::clearWaveformHover()
     hoveredWaveform = QUuid{};
 }
 
-void Canvas::updateWaveformHover(const QPoint &position)
+void Canvas::updateHover(const QPoint &position)
 {
-    auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(position));
+    auto *node = transform().m11() < detailZoom ? nullptr : qgraphicsitem_cast<NodeItem *>(itemAt(position));
     const QPointF local = node ? node->mapFromScene(mapToScene(position)) : QPointF();
-    const bool onResizeGrip = node && node->onResizeGrip(local);
-    const auto cursor = onResizeGrip ? Qt::SizeFDiagCursor : Qt::ArrowCursor;
+    const auto hit = node ? node->recordingHit(local) : WaveformHit{};
+    const auto cursor = node ? node->cursorAt(local, hit) : Qt::ArrowCursor;
     if (viewport()->cursor().shape() != cursor)
         viewport()->setCursor(cursor);
-    if (node && !onResizeGrip) {
-        const WaveformHit hit = node->recordingHit(local);
-        if (hit.region != WaveformRegion::None) {
-            if (hoveredWaveform != node->id)
-                clearWaveformHover();
-            hoveredWaveform = node->id;
-            const qreal radius = std::clamp(18 / transform().m11(), 7.0, 36.0);
-            node->setRecordingHover({hit, local, radius});
-            return;
-        }
+    if (node && cursor != Qt::SizeFDiagCursor && hit.region != WaveformRegion::None) {
+        if (hoveredWaveform != node->id)
+            clearWaveformHover();
+        hoveredWaveform = node->id;
+        const qreal radius = std::clamp(18 / transform().m11(), 7.0, 36.0);
+        node->setRecordingHover({hit, local, radius});
+        return;
     }
     clearWaveformHover();
 }
@@ -2414,7 +2564,7 @@ void Canvas::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    if (event->button() == Qt::LeftButton) {
+    if (event->button() == Qt::LeftButton && transform().m11() >= detailZoom) {
         if (NodeItem *node = resizeGripAt(position)) {
             setFocus();
             clearWaveformHover();
@@ -2432,7 +2582,7 @@ void Canvas::mousePressEvent(QMouseEvent *event)
             clearWaveformHover();
             wireStart = port;
             draftWire = workspace->addPath({});
-            draftWire->setZValue(-0.5);
+            draftWire->setZValue(2);
             draftWire->setAcceptedMouseButtons(Qt::NoButton);
             viewport()->setCursor(Qt::CrossCursor);
             updateWire(position);
@@ -2446,7 +2596,7 @@ void Canvas::mousePressEvent(QMouseEvent *event)
                 setFocus();
                 if (!node->isSelected())
                     selectNode(node->id);
-                updateWaveformHover(position);
+                updateHover(position);
                 waveformDrag = WaveformDrag{node->id, hit, local};
                 viewport()->setCursor(hit.region == WaveformRegion::TimeAxis ? Qt::SizeHorCursor : Qt::SizeVerCursor);
                 event->accept();
@@ -2502,7 +2652,7 @@ void Canvas::mouseMoveEvent(QMouseEvent *event)
         event->accept();
     } else {
         if (!spaceHeld && !event->buttons())
-            updateWaveformHover(position);
+            updateHover(position);
         else if (event->buttons())
             clearWaveformHover();
         QGraphicsView::mouseMoveEvent(event);
@@ -2523,7 +2673,7 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
             clearWaveformHover();
             viewport()->setCursor(Qt::OpenHandCursor);
         } else {
-            updateWaveformHover(position);
+            updateHover(position);
         }
         event->accept();
         return;
@@ -2544,8 +2694,8 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
     }
     if (wireStart && event->button() == Qt::LeftButton) {
         const auto target = portAt(event->position().toPoint());
-        if (target && (!(target->endpoint == wireStart->endpoint) || target->output != wireStart->output)) {
-            QString error = wireError(*target);
+        if (target && !(target == wireStart)) {
+            QString error = target->output == wireStart->output ? wireError(*target) : QString();
             if (error.isEmpty()) {
                 const Endpoint &from = wireStart->output ? wireStart->endpoint : target->endpoint;
                 const Endpoint &to = wireStart->output ? target->endpoint : wireStart->endpoint;
@@ -2557,9 +2707,9 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
                     addEdgeItem(graph.connections().value(id));
                     Q_EMIT topologyChanged();
                     Q_EMIT graphChanged();
-                    Q_EMIT message(replaced.isEmpty() ? QString("已连接端口")
-                        : replaced.size() == 1 ? QString("已替换输入连接")
-                        : QString("已切换输入来源，替换 %1 条连线").arg(replaced.size()));
+                    if (!replaced.isEmpty())
+                        Q_EMIT message(replaced.size() == 1 ? QString("已替换输入连接")
+                            : QString("已切换输入来源，替换 %1 条连线").arg(replaced.size()));
                 }
             }
             if (!error.isEmpty())
@@ -2574,9 +2724,15 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
 
 void Canvas::contextMenuEvent(QContextMenuEvent *event)
 {
-    if (wireStart || !resizingNode.isNull() || waveformDrag)
+    if (panButton != Qt::NoButton || wireStart || !resizingNode.isNull() || waveformDrag)
         return;
     QMenu menu(this);
+    const auto addPaste = [&] {
+        auto *action = menu.addAction("粘贴", this, [this, position = mapToScene(event->pos())] { pasteClipboard(position); });
+        action->setShortcut(QKeySequence::Paste);
+        const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+        action->setEnabled(mime && (mime->hasFormat("application/x-fantasyhost-nodes") || mime->hasText()));
+    };
     if (QGraphicsItem *item = itemAt(event->pos()); item && (item->flags() & QGraphicsItem::ItemIsSelectable)) {
         if (!item->isSelected()) {
             workspace->clearSelection();
@@ -2588,17 +2744,21 @@ void Canvas::contextMenuEvent(QContextMenuEvent *event)
                 menu.addAction("解除绑定", this, [this, id = node->id] { Q_EMIT fileBindingRequested(id, {}); });
             menu.addSeparator();
         }
-        menu.addAction("复制", this, &Canvas::copySelection)->setShortcut(QKeySequence::Copy);
-        menu.addAction("粘贴", this, [this, position = mapToScene(event->pos())] { pasteClipboard(position); })
-            ->setShortcut(QKeySequence::Paste);
+        const auto selected = workspace->selectedItems();
+        auto *copy = menu.addAction("复制", this, &Canvas::copySelection);
+        copy->setShortcut(QKeySequence::Copy);
+        copy->setEnabled(std::any_of(selected.cbegin(), selected.cend(), [](QGraphicsItem *i) { return i->type() == NodeItem::Type; }));
+        addPaste();
         menu.addSeparator();
         menu.addAction("删除选中项", this, &Canvas::removeSelection);
     } else {
         const QPointF position = mapToScene(event->pos());
-        menu.addAction("粘贴", this, [this, position] { pasteClipboard(position); })->setShortcut(QKeySequence::Paste);
+        addPaste();
         menu.addSeparator();
         for (const ModuleDefinition &definition : moduleDefinitions()) {
-            menu.addAction(definition.name, this, [this, id = definition.id, position] { addModuleAt(id, position); });
+            auto *action = menu.addAction(definition.name, this, [this, id = definition.id, position] { addModuleAt(id, position); });
+            if (definition.id == webApiType && graph.hasWebApi())
+                action->setEnabled(false);
         }
     }
     menu.exec(event->globalPos());
@@ -2642,7 +2802,7 @@ void Canvas::keyReleaseEvent(QKeyEvent *event)
         if (!event->isAutoRepeat()) {
             spaceHeld = false;
             if (!wireStart && resizingNode.isNull() && panButton == Qt::NoButton && !waveformDrag)
-                updateWaveformHover(viewport()->mapFromGlobal(QCursor::pos()));
+                updateHover(viewport()->mapFromGlobal(QCursor::pos()));
         }
         event->accept();
     } else {
@@ -2650,7 +2810,7 @@ void Canvas::keyReleaseEvent(QKeyEvent *event)
     }
 }
 
-void Canvas::focusOutEvent(QFocusEvent *event)
+void Canvas::resetGestures()
 {
     spaceHeld = false;
     panButton = Qt::NoButton;
@@ -2659,5 +2819,10 @@ void Canvas::focusOutEvent(QFocusEvent *event)
     clearWaveformHover();
     cancelWire();
     viewport()->unsetCursor();
+}
+
+void Canvas::focusOutEvent(QFocusEvent *event)
+{
+    resetGestures();
     QGraphicsView::focusOutEvent(event);
 }

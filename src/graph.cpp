@@ -19,6 +19,47 @@
 namespace {
 QString uuidText(const QUuid &id) { return id.toString(QUuid::WithoutBraces); }
 
+bool validPosition(QPointF position)
+{
+    return std::abs(position.x()) <= Graph::nodePositionLimit && std::abs(position.y()) <= Graph::nodePositionLimit;
+}
+
+bool fileDestination(const Node &target, const QString &port)
+{
+    return port == fileWritePort && target.type == fileModuleType;
+}
+
+// Dynamic definitions (notably text templates) may parse the entire parameter
+// set to produce their ports. Resolve each side once per graph edit or load.
+class PortLookup {
+public:
+    QString error(const Graph &graph, const Endpoint &from, const Endpoint &to);
+
+private:
+    using Ports = QHash<QString, PortDefinition>;
+    QHash<QUuid, Ports> inputs, outputs;
+
+    std::optional<PortDefinition> find(const Node *node, bool output, const QString &name)
+    {
+        if (!node)
+            return std::nullopt;
+        const auto &definition = *moduleDefinition(node->type);
+        if (!(output ? definition.dynamicOutputs : definition.dynamicInputs))
+            return portDefinition(definition, node->parameters, output, name);
+        auto &cache = output ? outputs : inputs;
+        auto it = cache.find(node->id);
+        if (it == cache.end()) {
+            it = cache.insert(node->id, Ports{});
+            for (const auto &port : modulePorts(definition, node->parameters, output))
+                it->insert(port.id, port);
+        }
+        const auto port = it->constFind(name);
+        if (port == it->cend())
+            return std::nullopt;
+        return *port;
+    }
+};
+
 QJsonObject endpointJson(const Endpoint &endpoint)
 {
     return {{"node", uuidText(endpoint.node)}, {"port", endpoint.port}};
@@ -78,7 +119,7 @@ bool Graph::hasWebApi() const
 QUuid Graph::addNode(const QString &type, QPointF position)
 {
     const ModuleDefinition *definition = moduleDefinition(type);
-    if (!definition || (type == webApiType && hasWebApi()))
+    if (!definition || !validPosition(position) || (type == webApiType && hasWebApi()))
         return {};
     const QUuid id = QUuid::createUuid();
     nodes_.insert(id, Node{id, type, position, moduleDefaultParameters(*definition), {}});
@@ -88,7 +129,7 @@ QUuid Graph::addNode(const QString &type, QPointF position)
 void Graph::moveNode(const QUuid &id, QPointF position)
 {
     const auto found = nodes_.find(id);
-    if (found != nodes_.end())
+    if (found != nodes_.end() && validPosition(position))
         found->position = position;
 }
 
@@ -116,36 +157,31 @@ bool Graph::setParameter(const QUuid &id, const QString &name, const QJsonValue 
     found->parameters.insert(name, value);
     normalizeParameters(definition, found->parameters);
     if (parameter->affectsPorts) {
-        QSet<QString> inputs;
-        QSet<QString> outputs;
-        for (const auto &port : modulePorts(definition, found->parameters, false))
-            inputs.insert(port.id);
-        for (const auto &port : modulePorts(definition, found->parameters, true))
-            outputs.insert(port.id);
-        for (auto edge = connections_.begin(); edge != connections_.end();) {
-            const bool missingInput = edge->to.node == id && !inputs.contains(edge->to.port);
-            const bool missingOutput = edge->from.node == id && !outputs.contains(edge->from.port);
-            if (missingInput || missingOutput) {
-                if (removed)
-                    removed->append(edge.key());
-                edge = connections_.erase(edge);
-            } else {
-                ++edge;
-            }
+        PortLookup lookup;
+        QList<QUuid> invalid;
+        for (const Connection &edge : std::as_const(connections_)) {
+            // A dynamic port can keep its ID while changing type (e.g. filter CH1).
+            if ((edge.to.node == id || edge.from.node == id) && !lookup.error(*this, edge.from, edge.to).isEmpty())
+                invalid.append(edge.id);
         }
+        for (const QUuid &edge : std::as_const(invalid))
+            connections_.remove(edge);
+        if (removed)
+            removed->append(invalid);
     }
     return true;
 }
 
 void Graph::removeNode(const QUuid &id)
 {
-    for (auto it = connections_.begin(); it != connections_.end();) {
-        if (it->from.node == id || it->to.node == id)
-            it = connections_.erase(it);
-        else
-            ++it;
+    QList<QUuid> incident;
+    for (const Connection &edge : std::as_const(connections_)) {
+        if (edge.from.node == id || edge.to.node == id)
+            incident.append(edge.id);
     }
     nodes_.remove(id);
+    for (const QUuid &edge : std::as_const(incident))
+        connections_.remove(edge);
 }
 
 void Graph::removeConnection(const QUuid &id) { connections_.remove(id); }
@@ -164,12 +200,11 @@ bool Graph::conflictsWithInput(const Connection &existing, const Endpoint &from,
         || (moduleDefinition(node(to.node)->type)->recordsWaveform && (usesFileSource(existing.from) || usesFileSource(from)));
 }
 
-QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool replaceInput) const
+QString PortLookup::error(const Graph &graph, const Endpoint &from, const Endpoint &to)
 {
-    const Node *source = node(from.node);
-    const Node *target = node(to.node);
-    const auto output = source ? portDefinition(*moduleDefinition(source->type), source->parameters, true, from.port) : std::nullopt;
-    const auto input = target ? portDefinition(*moduleDefinition(target->type), target->parameters, false, to.port) : std::nullopt;
+    const Node *target = graph.node(to.node);
+    const auto output = find(graph.node(from.node), true, from.port);
+    const auto input = find(target, false, to.port);
     if (!output || !input)
         return "请连接一个输出端口和一个输入端口。";
     const bool scalarInput = input->type == DataType::Any
@@ -201,10 +236,19 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
     }
     if (from.node == to.node)
         return "端口必须属于不同的模块。";
-    if (output->type == DataType::FileWrite && (target->type != fileModuleType || to.port != fileWritePort))
+    if (output->type == DataType::FileWrite && !fileDestination(*target, to.port))
         return "请把写入模块连接到文件模块的「写入」端口。";
+    return {};
+}
 
-    QMultiHash<QUuid, QUuid> downstream;
+QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool replaceInput) const
+{
+    if (const auto problem = PortLookup{}.error(*this, from, to); !problem.isEmpty())
+        return problem;
+    const Node &target = *node(to.node);
+    const bool writer = fileDestination(target, to.port);
+    bool hasIncoming = false;
+    bool hasOutgoing = false;
     for (const Connection &connection : connections_) {
         if (conflictsWithInput(connection, from, to)) {
             if (connection.to == to && connection.from == from)
@@ -213,16 +257,24 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
                 return connection.to == to ? "每个输入端口只能连接一个输出。" : "波形记录器只能连接一种输入来源。";
             continue;
         }
-        if (output->type == DataType::FileWrite && connection.from == from)
+        if (writer && connection.from == from)
             return "每个文件写入输出只能绑定一个目标。";
-        const QString &targetType = node(connection.to.node)->type;
+        hasIncoming |= connection.to.node == from.node;
+        hasOutgoing |= connection.from.node == to.node;
+    }
+    // The usual source-to-sink drag cannot close a loop. Avoid building a
+    // reachability index on every mouse move in that case.
+    if (!hasIncoming || !hasOutgoing || writer || target.type == webApiType)
+        return {};
+
+    QMultiHash<QUuid, QUuid> downstream;
+    for (const Connection &connection : connections_) {
+        const Node &otherTarget = *node(connection.to.node);
         // A file target binding and an API snapshot both terminate downstream delivery.
-        if (targetType == webApiType || (connection.to.port == fileWritePort && targetType == fileModuleType))
+        if (otherTarget.type == webApiType || fileDestination(otherTarget, connection.to.port))
             continue;
         downstream.insert(connection.from.node, connection.to.node);
     }
-    if (output->type == DataType::FileWrite || target->type == webApiType)
-        return {};
 
     QList<QUuid> pending{to.node};
     QSet<QUuid> visited{to.node};
@@ -230,14 +282,66 @@ QString Graph::connectionError(const Endpoint &from, const Endpoint &to, bool re
         const QUuid current = pending.takeLast();
         if (current == from.node)
             return "这条连接会形成反馈环路。";
-        for (const QUuid &next : downstream.values(current)) {
-            if (!visited.contains(next)) {
-                visited.insert(next);
-                pending.append(next);
+        const auto range = downstream.equal_range(current);
+        for (auto next = range.first; next != range.second; ++next) {
+            if (!visited.contains(*next)) {
+                visited.insert(*next);
+                pending.append(*next);
             }
         }
     }
     return {};
+}
+
+QString Graph::topologyError() const
+{
+    // During a load, validate the complete topology once, independent of file order.
+    PortLookup lookup;
+    QSet<std::pair<QUuid, QString>> inputs, writers;
+    QHash<QUuid, bool> recorderFileInputs;
+    QMultiHash<QUuid, QUuid> downstream;
+    QHash<QUuid, qsizetype> indegree;
+    for (const Connection &edge : connections_) {
+        if (const auto problem = lookup.error(*this, edge.from, edge.to); !problem.isEmpty())
+            return problem;
+        const auto input = std::make_pair(edge.to.node, edge.to.port);
+        if (inputs.contains(input))
+            return "每个输入端口只能连接一个输出。";
+        inputs.insert(input);
+        const Node &target = *node(edge.to.node);
+        if (moduleDefinition(target.type)->recordsWaveform) {
+            const auto previous = recorderFileInputs.constFind(target.id);
+            const bool file = usesFileSource(edge.from);
+            if (previous != recorderFileInputs.cend() && (*previous || file))
+                return "波形记录器只能连接一种输入来源。";
+            recorderFileInputs.insert(target.id, file);
+        }
+        if (fileDestination(target, edge.to.port)) {
+            const auto output = std::make_pair(edge.from.node, edge.from.port);
+            if (writers.contains(output))
+                return "每个文件写入输出只能绑定一个目标。";
+            writers.insert(output);
+        } else if (target.type != webApiType) {
+            downstream.insert(edge.from.node, edge.to.node);
+            ++indegree[edge.to.node];
+        }
+    }
+
+    QList<QUuid> ready;
+    for (const Node &node : nodes_) {
+        if (!indegree.contains(node.id))
+            ready.append(node.id);
+    }
+    qsizetype visited = 0;
+    while (!ready.isEmpty()) {
+        const auto range = downstream.equal_range(ready.takeLast());
+        ++visited;
+        for (auto next = range.first; next != range.second; ++next) {
+            if (--indegree[*next] == 0)
+                ready.append(*next);
+        }
+    }
+    return visited == nodes_.size() ? QString() : QStringLiteral("这条连接会形成反馈环路。");
 }
 
 QUuid Graph::connect(const Endpoint &from, const Endpoint &to, QList<QUuid> *replaced, QString &error)
@@ -246,10 +350,12 @@ QUuid Graph::connect(const Endpoint &from, const Endpoint &to, QList<QUuid> *rep
     if (!error.isEmpty())
         return {};
 
+    // A caller may have taken the endpoint directly from the connection being replaced.
+    const Connection edge{QUuid::createUuid(), from, to};
     if (replaced) {
         replaced->clear();
         for (auto it = connections_.begin(); it != connections_.end();) {
-            if (conflictsWithInput(it.value(), from, to)) {
+            if (conflictsWithInput(it.value(), edge.from, edge.to)) {
                 replaced->append(it.key());
                 it = connections_.erase(it);
             } else {
@@ -257,29 +363,47 @@ QUuid Graph::connect(const Endpoint &from, const Endpoint &to, QList<QUuid> *rep
             }
         }
     }
-    const QUuid id = QUuid::createUuid();
-    connections_.insert(id, Connection{id, from, to});
-    return id;
+    connections_.insert(edge.id, edge);
+    return edge.id;
 }
 
-bool Graph::save(const QString &path, QString &error) const
+QByteArray Graph::toJson(const QList<QUuid> *selection) const
 {
     QJsonArray nodes;
-    for (const Node &node : nodes_) {
+    const auto appendNode = [&](const Node &node) {
         QJsonObject entry{{"id", uuidText(node.id)}, {"type", node.type},
                           {"x", node.position.x()}, {"y", node.position.y()}, {"parameters", node.parameters}};
         if (node.customSize.isValid())
             entry.insert("size", QJsonObject{{"width", node.customSize.width()}, {"height", node.customSize.height()}});
         nodes.append(entry);
+    };
+    QSet<QUuid> seen;
+    if (selection) {
+        for (const QUuid &id : *selection) {
+            if (const Node *item = node(id); item && !seen.contains(id)) {
+                seen.insert(id);
+                appendNode(*item);
+            }
+        }
+    } else {
+        for (const Node &item : nodes_)
+            appendNode(item);
     }
     QJsonArray connections;
     for (const Connection &edge : connections_) {
+        if (selection && !(seen.contains(edge.from.node) && seen.contains(edge.to.node)))
+            continue;
         connections.append(QJsonObject{{"id", uuidText(edge.id)}, {"from", endpointJson(edge.from)},
                                        {"to", endpointJson(edge.to)}});
     }
     const QJsonDocument document(QJsonObject{{"format", "FantasyHost"}, {"version", 1},
                                              {"nodes", nodes}, {"connections", connections}});
-    const QByteArray data = document.toJson();
+    return document.toJson(QJsonDocument::Compact);
+}
+
+bool Graph::save(const QString &path, QString &error) const
+{
+    const QByteArray data = toJson(nullptr);
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
         error = file.errorString();
@@ -344,7 +468,7 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
         const QJsonValue x = object.value("x");
         const QJsonValue y = object.value("y");
         if (id.isNull() || candidate.nodes_.contains(id) || !x.isDouble() || !y.isDouble()
-            || std::abs(x.toDouble()) > nodePositionLimit || std::abs(y.toDouble()) > nodePositionLimit
+            || !validPosition({x.toDouble(), y.toDouble()})
             || !object.value("parameters").isObject()) {
             error = QString("模块 %1 的标识、坐标或参数格式无效。").arg(definition->name);
             return false;
@@ -431,11 +555,11 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
                      && (to.port == migrated.value() || moduleDefinition(candidate.node(to.node)->type)->recordsWaveform))
                 continue;
         }
-        error = candidate.connectionError(from, to, false);
-        if (!error.isEmpty())
-            return false;
         candidate.connections_.insert(id, Connection{id, from, to});
     }
+    error = candidate.topologyError();
+    if (!error.isEmpty())
+        return false;
     for (auto preview = legacyCameraPreviews.cbegin(); preview != legacyCameraPreviews.cend(); ++preview) {
         const QSizeF size = preview.value().isValid() ? preview.value() : imageViewerDefaultSize;
         const QUuid viewer = candidate.addNode(imageViewerType, migratedViewerPosition(candidate, *candidate.node(preview.key()), size));
@@ -450,32 +574,7 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
 
 QByteArray Graph::selectionJson(const QList<QUuid> &ids) const
 {
-    QList<QUuid> selected;
-    QSet<QUuid> seen;
-    for (const QUuid &id : ids) {
-        if (nodes_.contains(id) && !seen.contains(id)) {
-            seen.insert(id);
-            selected.append(id);
-        }
-    }
-    QJsonArray nodes;
-    for (const QUuid &id : selected) {
-        const Node &node = nodes_[id];
-        QJsonObject entry{{"id", uuidText(node.id)}, {"type", node.type},
-                          {"x", node.position.x()}, {"y", node.position.y()}, {"parameters", node.parameters}};
-        if (node.customSize.isValid())
-            entry.insert("size", QJsonObject{{"width", node.customSize.width()}, {"height", node.customSize.height()}});
-        nodes.append(entry);
-    }
-    QJsonArray connections;
-    for (const Connection &edge : connections_) {
-        if (seen.contains(edge.from.node) && seen.contains(edge.to.node))
-            connections.append(QJsonObject{{"id", uuidText(edge.id)}, {"from", endpointJson(edge.from)},
-                                           {"to", endpointJson(edge.to)}});
-    }
-    const QJsonDocument document(QJsonObject{{"format", "FantasyHost"}, {"version", 1},
-                                             {"nodes", nodes}, {"connections", connections}});
-    return document.toJson();
+    return toJson(&ids);
 }
 
 bool Graph::paste(const QByteArray &data, QPointF topLeft, QList<QUuid> *added, QString &error)
@@ -496,30 +595,31 @@ bool Graph::insertGraph(const Graph &source, QPointF topLeft, QList<QUuid> *adde
         error = "当前工程已有 Web API 模块。";
         return false;
     }
-    QPointF origin;
-    bool first = true;
-    for (const Node &node : source.nodes()) {
-        if (first) {
-            origin = node.position;
-            first = false;
-        } else {
-            origin.setX(std::min(origin.x(), node.position.x()));
-            origin.setY(std::min(origin.y(), node.position.y()));
-        }
+    if (!std::isfinite(topLeft.x()) || !std::isfinite(topLeft.y())) {
+        error = "目标位置无效。";
+        return false;
     }
-    const QPointF offset = topLeft - origin;
+    // Keep implicitly shared snapshots so inserting a graph into itself also terminates.
+    const auto sourceNodes = source.nodes();
+    const auto sourceEdges = source.connections();
+    QPointF origin = sourceNodes.first().position;
+    QPointF end = origin;
+    for (const Node &node : sourceNodes) {
+        origin.setX(std::min(origin.x(), node.position.x()));
+        origin.setY(std::min(origin.y(), node.position.y()));
+        end.setX(std::max(end.x(), node.position.x()));
+        end.setY(std::max(end.y(), node.position.y()));
+    }
+    // Clamp the group as a whole to preserve spacing near the canvas boundary.
     constexpr double limit = Graph::nodePositionLimit;
+    const QPointF offset(std::clamp(topLeft.x() - origin.x(), -limit - origin.x(), limit - end.x()),
+                         std::clamp(topLeft.y() - origin.y(), -limit - origin.y(), limit - end.y()));
 
-    QMap<QUuid, QUuid> remap;
+    QHash<QUuid, QUuid> remap;
+    remap.reserve(sourceNodes.size());
     QList<QUuid> insertedNodes;
-    QList<QUuid> insertedEdges;
-    const auto rollback = [this, &insertedEdges, &insertedNodes] {
-        for (const QUuid &id : insertedEdges)
-            connections_.remove(id);
-        for (const QUuid &id : insertedNodes)
-            nodes_.remove(id);
-    };
-    for (const Node &node : source.nodes()) {
+    insertedNodes.reserve(sourceNodes.size());
+    for (const Node &node : sourceNodes) {
         const QUuid id = QUuid::createUuid();
         remap.insert(node.id, id);
         Node copy = node;
@@ -529,20 +629,12 @@ bool Graph::insertGraph(const Graph &source, QPointF topLeft, QList<QUuid> *adde
         nodes_.insert(id, copy);
         insertedNodes.append(id);
     }
-    for (const Connection &edge : source.connections()) {
-        if (!remap.contains(edge.from.node) || !remap.contains(edge.to.node))
-            continue;
+    // Source edges are already validated. Remapping every node creates a disjoint graph.
+    for (const Connection &edge : sourceEdges) {
         const Endpoint from{remap.value(edge.from.node), edge.from.port};
         const Endpoint to{remap.value(edge.to.node), edge.to.port};
-        const QString problem = connectionError(from, to, false);
-        if (!problem.isEmpty()) {
-            error = problem;
-            rollback();
-            return false;
-        }
         const QUuid id = QUuid::createUuid();
         connections_.insert(id, Connection{id, from, to});
-        insertedEdges.append(id);
     }
     if (added)
         *added = insertedNodes;

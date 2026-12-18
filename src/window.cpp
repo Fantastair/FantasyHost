@@ -4,6 +4,7 @@
 #include "colorpicker.h"
 #include "filemodule.h"
 #include "imageviewer.h"
+#include "inspectorfield.h"
 #include "openmv.h"
 #include "scope.h"
 #include "screencolorpicker.h"
@@ -26,8 +27,8 @@
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QGraphicsScene>
 #include <QHBoxLayout>
-#include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -49,10 +50,10 @@
 #include <QStatusBar>
 #include <QStyle>
 #include <QStyleHints>
-#include <QStyleOptionComboBox>
-#include <QStylePainter>
+#include <QStyledItemDelegate>
 #include <QToolBar>
 #include <QToolButton>
+#include <QToolTip>
 #include <QThread>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -108,10 +109,10 @@ const QMap<QString, WorkspaceIcon> moduleIcons{
     {"control", WorkspaceIcon::Control}, {colorPickerType, WorkspaceIcon::Color},
     {"serial", WorkspaceIcon::Serial}, {openMvType, WorkspaceIcon::Camera}, {imageViewerType, WorkspaceIcon::Image},
     {"scope", WorkspaceIcon::Waveform},
-    {"recorder", WorkspaceIcon::Recorder}, {formattedTextType, WorkspaceIcon::Text}, {textDisplayType, WorkspaceIcon::Text},
+    {"recorder", WorkspaceIcon::Recorder}, {formattedTextType, WorkspaceIcon::Template}, {textDisplayType, WorkspaceIcon::Text},
     {"spectrum", WorkspaceIcon::Spectrum},
     {"filter", WorkspaceIcon::Filter},
-    {fileModuleType, WorkspaceIcon::File},
+    {fileModuleType, WorkspaceIcon::File}, {webApiType, WorkspaceIcon::WebApi},
 };
 
 #ifdef Q_OS_WIN
@@ -230,8 +231,8 @@ QString chooseWindowsExportFile(QWidget *parent, const QString &directory, const
 void showNodeStatus(QLabel &label, const QString &status)
 {
     label.setText(status);
-    if (label.objectName() == "recorderStatus")
-        label.setVisible(!status.isEmpty() && status != "等待输入" && status != "正在采集");
+    label.setVisible(!status.isEmpty() && (!label.property("hideIdle").toBool()
+        || (status != "等待输入" && status != "正在采集")));
 }
 
 QLabel *wrappedLabel(const QString &text, QWidget *parent)
@@ -246,7 +247,7 @@ QLabel *wrappedLabel(const QString &text, QWidget *parent)
 class NumberEditor final : public QWidget {
 public:
     NumberEditor(const ParameterDefinition &parameter, double maximum, double current, QWidget *parent)
-        : QWidget(parent), spin(new QDoubleSpinBox(this)), minus(new QToolButton(this)), plus(new QToolButton(this))
+        : QWidget(parent), spin(new InspectorField<QDoubleSpinBox>(this)), minus(new QToolButton(this)), plus(new QToolButton(this))
     {
         setObjectName("numberEditor");
         setAttribute(Qt::WA_StyledBackground);
@@ -298,33 +299,51 @@ private:
     QToolButton *const plus;
 };
 
-class WorkspaceComboBox final : public QComboBox {
+class ModuleDelegate final : public QStyledItemDelegate {
 public:
-    explicit WorkspaceComboBox(QWidget *parent) : QComboBox(parent)
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
     {
-        setProperty("workspaceChevron", true);
+        QStyleOptionViewItem label(option);
+        label.rect.adjust(0, 0, -30, 0);
+        QStyledItemDelegate::paint(painter, label, index);
+    }
+};
+
+class PortSelector final : public WorkspaceComboBox {
+public:
+    PortSelector(bool camera, QWidget *parent) : WorkspaceComboBox(parent), camera(camera)
+    {
+        setObjectName("serialPortSelector");
+        setEditable(true);
+        setInsertPolicy(NoInsert);
+        setCompleter(nullptr);
+        lineEdit()->setPlaceholderText(camera ? "自动检测" : "选择或输入");
     }
 
-protected:
-    void paintEvent(QPaintEvent *) override
+    void showPopup() override
     {
-        QStyleOptionComboBox option;
-        initStyleOption(&option);
-        const QRect arrow = style()->subControlRect(QStyle::CC_ComboBox, &option, QStyle::SC_ComboBoxArrow, this);
-        QStylePainter painter(this);
-        // Keep the native hit target and label layout while drawing our own indicator.
-        option.subControls = QStyle::SC_ComboBoxFrame;
-        painter.drawComplexControl(QStyle::CC_ComboBox, option);
-        painter.drawControl(QStyle::CE_ComboBoxLabel, option);
-
-        const QPointF center = QRectF(arrow).center();
-        const qreal direction = (option.state & QStyle::State_On) ? -1 : 1;
-        const QColor color = option.palette.color(isEnabled() ? QPalette::PlaceholderText : QPalette::ButtonText);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.drawPolyline(QPolygonF{center + QPointF(-4, -2 * direction), center + QPointF(0, 2 * direction),
-                                      center + QPointF(4, -2 * direction)});
+        // Refresh on demand without replacing a manually entered port.
+        const QString text = currentText();
+        {
+            const QSignalBlocker hold(this);
+            clear();
+            for (const auto &port : availableSerialPorts(camera)) {
+                addItem(port.portName());
+                setItemData(count() - 1, port.description(), Qt::ToolTipRole);
+            }
+            setCurrentIndex(findText(text));
+            setEditText(text);
+        }
+        if (count())
+            WorkspaceComboBox::showPopup();
+        else
+            QToolTip::showText(mapToGlobal(rect().bottomLeft()), "未发现串口", this);
     }
+
+private:
+    const bool camera;
 };
 
 }
@@ -345,22 +364,14 @@ MainWindow::MainWindow(QWidget *parent)
     createDockPanels();
     createActions();
 
-    auto *hint = new QLabel("滚轮缩放  ·  中键或空格加左键平移  ·  拖动端口接线", this);
-    statusBar()->addWidget(hint, 1);
-    // A command-line project can post its message before the status bar is shown.
-    connect(statusBar(), &QStatusBar::messageChanged, hint, [hint](const QString &text) {
-        hint->setVisible(text.isEmpty());
-    });
     zoomStatus = new QLabel("100%", this);
     zoomStatus->setMinimumWidth(56);
+    zoomStatus->setToolTip("滚轮缩放 · 中键或空格加左键平移 · Home 适配画布");
     zoomStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     statusBar()->addPermanentWidget(zoomStatus);
 
     connect(canvas, &Canvas::graphChanged, this, &MainWindow::markModified);
-    connect(canvas, &Canvas::topologyChanged, this, [this] {
-        runner.sync(graph);
-        recordingFileDestinations.removeIf([this](QHash<QUuid, QString>::iterator item) { return !graph.node(item.key()); });
-    });
+    connect(canvas, &Canvas::topologyChanged, this, &MainWindow::syncGraph);
     connect(canvas, &Canvas::controlActivated, &runner, &GraphRunner::activateControl);
     connect(canvas, &Canvas::colorPicked, this, [this](const QUuid &id, const QColor &color) {
         setParameter(id, colorPort, color.name());
@@ -378,16 +389,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (!pickScreenColor(this, [this, id](const QColor &color) { canvas->setColorPickerColor(id, color); }))
             statusBar()->showMessage("无法读取屏幕像素。", 4500);
     });
-    connect(canvas, &Canvas::textEditRequested, this, [this](const QUuid &id) {
-        if (canvas->selectedNode() != id)
-            canvas->selectNode(id);
-        inspectorDock->show();
-        inspectorDock->raise();
-        if (auto *editor = inspectorDock->findChild<QPlainTextEdit *>("textTemplateInput"))
-            editor->setFocus(Qt::MouseFocusReason);
-        else if (textDisplayPreview)
-            textDisplayPreview->setFocus(Qt::MouseFocusReason);
-    });
+    connect(canvas, &Canvas::textEditRequested, this, &MainWindow::focusTextEditor);
     connect(canvas, &Canvas::fileBrowseRequested, this, &MainWindow::chooseFileBinding);
     connect(canvas, &Canvas::fileBindingRequested, this, [this](const QUuid &id, const QString &path) {
         setParameter(id, filePathParameter, path);
@@ -806,13 +808,15 @@ void MainWindow::refreshAppearance()
 #ifdef Q_OS_WIN
     updateNativeFrame();
 #endif
+    const QIcon addIcon = workspaceIcon(WorkspaceIcon::Add, colors.muted);
     for (int row = 0; row < library->count(); ++row) {
         QListWidgetItem *item = library->item(row);
         const QString id = item->data(Qt::UserRole).toString();
-        const auto found = moduleIcons.constFind(id);
-        if (found != moduleIcons.cend())
-            item->setIcon(workspaceIcon(found.value(), colors.muted));
+        item->setIcon(workspaceIcon(moduleIcons.value(id, WorkspaceIcon::Module), colors.muted));
+        library->itemWidget(item)->findChild<QToolButton *>()->setIcon(addIcon);
     }
+    if (auto *empty = inspectorDock->findChild<QLabel *>("emptySelection"))
+        empty->setPixmap(workspaceIcon(WorkspaceIcon::Settings, colors.disabled).pixmap(QSize(32, 32)));
 }
 
 void MainWindow::createDockHeader(QDockWidget *dock)
@@ -861,22 +865,36 @@ void MainWindow::createDockPanels()
     library->setAccessibleName("模块库");
     library->setIconSize(QSize(18, 18));
     library->setSpacing(1);
+    library->setUniformItemSizes(true);
+    library->setItemDelegate(new ModuleDelegate(library));
+    library->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    library->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     for (const ModuleDefinition &definition : moduleDefinitions()) {
         auto *item = new QListWidgetItem(definition.name, library);
         item->setData(Qt::UserRole, definition.id);
-        item->setToolTip(definition.description);
-        item->setSizeHint(QSize(150, 34));
+        item->setToolTip(definition.name + "\n" + definition.description);
+        item->setSizeHint(QSize(112, 34));
+        auto *row = new QWidget(library);
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(0, 0, 3, 0);
+        auto *add = new QToolButton(row);
+        add->setObjectName("addModule");
+        add->setToolTip("添加" + definition.name);
+        add->setAccessibleName(add->toolTip());
+        add->setFocusPolicy(Qt::NoFocus);
+        add->setFixedSize(26, 26);
+        add->setIconSize({16, 16});
+        layout->addStretch();
+        layout->addWidget(add);
+        library->setItemWidget(item, row);
+        connect(add, &QToolButton::clicked, this, [this, item] {
+            library->setCurrentItem(item);
+            canvas->addModule(item->data(Qt::UserRole).toString());
+        });
     }
-    library->setCurrentRow(0);
     libraryLayout->addWidget(library, 1);
-    auto *addModuleButton = new QPushButton("添加到画布", libraryPane);
-    libraryLayout->addWidget(addModuleButton);
     connect(library, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
         canvas->addModule(item->data(Qt::UserRole).toString());
-    });
-    connect(addModuleButton, &QPushButton::clicked, this, [this] {
-        if (const auto *item = library->currentItem())
-            canvas->addModule(item->data(Qt::UserRole).toString());
     });
     libraryPane->setMinimumWidth(158);
     libraryDock->setWidget(libraryPane);
@@ -886,7 +904,8 @@ void MainWindow::createDockPanels()
     inspectorDock = new QDockWidget("参数", this);
     inspectorDock->setObjectName("inspectorDock");
     inspectorDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
-    auto *scroll = new QScrollArea(inspectorDock);
+    inspectorScroll = new QScrollArea(inspectorDock);
+    auto *scroll = inspectorScroll;
     scroll->setObjectName("inspectorScroll");
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
@@ -895,17 +914,58 @@ void MainWindow::createDockPanels()
     inspector->setObjectName("inspectorPane");
     inspector->setAttribute(Qt::WA_StyledBackground);
     inspectorLayout = new QVBoxLayout(inspector);
-    inspectorLayout->setContentsMargins(14, 7, 14, 14);
-    inspectorLayout->setSpacing(12);
+    inspectorLayout->setContentsMargins(12, 8, 12, 12);
+    inspectorLayout->setSpacing(10);
     scroll->setWidget(inspector);
     inspectorDock->setWidget(scroll);
     createDockHeader(inspectorDock);
     addDockWidget(Qt::RightDockWidgetArea, inspectorDock);
-    resizeDocks({libraryDock, inspectorDock}, {182, 284}, Qt::Horizontal);
+    resizeDocks({libraryDock, inspectorDock}, {222, 284}, Qt::Horizontal);
+}
+
+void MainWindow::focusTextEditor(const QUuid &id)
+{
+    if (canvas->selectedNode() != id)
+        canvas->selectNode(id);
+    inspectorDock->show();
+    inspectorDock->raise();
+    if (auto *editor = inspectorDock->findChild<QPlainTextEdit *>("textTemplateInput"))
+        editor->setFocus(Qt::OtherFocusReason);
+    else if (textDisplayPreview)
+        textDisplayPreview->setFocus(Qt::OtherFocusReason);
+}
+
+void MainWindow::syncGraph()
+{
+    runner.sync(graph);
+    const auto removed = [this](auto it) { return !graph.node(it.key()); };
+    recordingFileDestinations.removeIf(removed);
+    serialHistory.removeIf(removed);
+    serialDrafts.removeIf(removed);
+    if (textTemplateDrafts.removeIf(removed) && textTemplateDrafts.isEmpty())
+        updateTitle();
+    const bool canAddApi = !graph.hasWebApi();
+    for (int row = 0; row < library->count(); ++row) {
+        auto *item = library->item(row);
+        if (item->data(Qt::UserRole).toString() == webApiType) {
+            if (item->flags().testFlag(Qt::ItemIsEnabled) == canAddApi)
+                break;
+            item->setFlags(item->flags().setFlag(Qt::ItemIsEnabled, canAddApi));
+            library->itemWidget(item)->setEnabled(canAddApi);
+            break;
+        }
+    }
 }
 
 void MainWindow::refreshInspector()
 {
+    const auto selected = canvas->selectedNode();
+    if (inspectedNode != selected)
+        inspectorScroll->verticalScrollBar()->setValue(0);
+    serialPreviewTimer.stop();
+    parameterForm = nullptr;
+    serialSend = nullptr;
+    serialClear = nullptr;
     serialPreview = nullptr;
     serialInput = nullptr;
     textDisplayPreview = nullptr;
@@ -914,16 +974,28 @@ void MainWindow::refreshInspector()
         delete item->widget();
         delete item;
     }
-    inspectedNode = canvas->selectedNode();
+    inspectedNode = selected;
     nodeStatus = nullptr;
     const Node *node = graph.node(inspectedNode);
     QWidget *pane = inspectorLayout->parentWidget();
     if (!node) {
-        const QString prompt = canvas->selectedConnectionCount() > 0
-            ? "按 Delete 删除选中的连接。"
-            : "选择一个模块以查看参数和运行状态。";
-        inspectorLayout->addWidget(wrappedLabel(prompt, pane));
-        inspectorLayout->addStretch();
+        const int connections = canvas->selectedConnectionCount();
+        const int modules = canvas->scene()->selectedItems().size() - connections;
+        auto *icon = new QLabel(pane);
+        icon->setObjectName("emptySelection");
+        icon->setPixmap(workspaceIcon(WorkspaceIcon::Settings, themeColors(darkAppearance.value_or(false)).disabled)
+                            .pixmap(QSize(32, 32)));
+        inspectorLayout->addStretch(1);
+        inspectorLayout->addWidget(icon, 0, Qt::AlignHCenter);
+        QStringList summary;
+        if (modules)
+            summary.append(QString("%1 个模块").arg(modules));
+        if (connections)
+            summary.append(QString("%1 条连线").arg(connections));
+        auto *selection = wrappedLabel(summary.isEmpty() ? "未选中模块" : summary.join(" · "), pane);
+        selection->setAlignment(Qt::AlignCenter);
+        inspectorLayout->addWidget(selection);
+        inspectorLayout->addStretch(2);
         return;
     }
 
@@ -936,8 +1008,7 @@ void MainWindow::refreshInspector()
     font.setPointSizeF(font.pointSizeF() + 3);
     name->setFont(font);
     inspectorLayout->addWidget(name);
-    if (!definition.displaysImage && !definition.displaysPlainText)
-        inspectorLayout->addWidget(wrappedLabel(definition.description, pane));
+    name->setToolTip(definition.description);
     if (definition.id == webApiType) {
         createWebApiControls(pane, *node);
         inspectorLayout->addStretch();
@@ -948,14 +1019,11 @@ void MainWindow::refreshInspector()
         inspectorLayout->addStretch();
         return;
     }
-    if (!definition.displaysText) {
-        const QString status = runner.status(id);
-        nodeStatus = wrappedLabel(status.isEmpty() ? QString("等待输入") : status, pane);
+    if (!definition.displaysText && definition.id != colorPickerType) {
+        nodeStatus = wrappedLabel({}, pane);
         nodeStatus->setAccessibleName("模块状态");
-        if (definition.recordsWaveform) {
-            nodeStatus->setObjectName("recorderStatus");
-            showNodeStatus(*nodeStatus, status);
-        }
+        nodeStatus->setProperty("hideIdle", definition.recordsWaveform || definition.scope);
+        showNodeStatus(*nodeStatus, runner.status(id));
         inspectorLayout->addWidget(nodeStatus);
     }
     if (definition.displaysPlainText) {
@@ -972,9 +1040,8 @@ void MainWindow::refreshInspector()
         createScopeControls(pane, id);
     else if (definition.recordsWaveform)
         createRecorderControls(pane, id);
-    if (definition.id == "serial")
-        createSerialControls(pane, *node);
-    else if (definition.id == "openmv") {
+    const bool camera = definition.id == openMvType;
+    if (camera) {
         const bool cameraOpen = runner.isOpen(id);
         auto *toggle = new QPushButton(cameraOpen ? "断开相机" : "连接相机", pane);
         toggle->setObjectName("cameraToggle");
@@ -994,225 +1061,250 @@ void MainWindow::refreshInspector()
             });
             inspectorLayout->addWidget(apply);
         }
-    } else if (definition.manualOpen) {
+    } else if (definition.manualOpen && definition.id != "serial") {
         auto *toggle = new QPushButton(runner.isOpen(id) ? "停止模块" : "启动模块", pane);
         connect(toggle, &QPushButton::clicked, this, [this, id] { toggleDevice(id); });
         inspectorLayout->addWidget(toggle);
     }
 
-    const bool camera = definition.id == "openmv";
+    if (definition.parameters.isEmpty()) {
+        inspectorLayout->addStretch();
+        return;
+    }
     const auto makeForm = [](QWidget *parent) {
         auto *form = new QFormLayout(parent);
-        form->setContentsMargins(0, 4, 0, 4);
+        form->setContentsMargins(0, 0, 0, 0);
+        form->setSpacing(6);
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
         form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         return form;
     };
     auto *mainFormPane = new QWidget(pane);
-    auto *mainForm = makeForm(mainFormPane);
-    if (!definition.parameters.isEmpty())
-        inspectorLayout->addWidget(mainFormPane);
-    else
-        delete mainFormPane;
-    for (const ParameterDefinition &parameter : definition.parameters) {
+    parameterForm = makeForm(mainFormPane);
+    inspectorLayout->addWidget(mainFormPane);
+    for (const auto &parameter : definition.parameters) {
         if (definition.recordsWaveform && parameter.id == "csvPath")
             continue;
-        const bool stream = definition.id == "filter" && node->parameters.value("processType").toString() == "stream";
-        if ((definition.id == "spectrum" || (definition.id == "filter" && !stream)) && parameter.id == "channels"
-            && node->parameters.value("inputLayout") != "ports")
+        if (definition.id == "serial" && (parameter.id == "rxFormat" || parameter.id == "txFormat" || parameter.id == "lineEnding"))
             continue;
-        if (definition.id == "filter") {
-            if (!stream && (parameter.id == "encoding" || parameter.id == "sampleRate"))
-                continue;
-            const QString mode = node->parameters.value("filterMode").toString();
-            const bool band = mode == "bandpass" || mode == "bandstop";
-            const bool notch = mode == "notch";
-            const bool bypass = mode == "bypass";
-            if (notch && (parameter.id == "cutoff" || parameter.id == "tapCount"
-                          || parameter.id == "bandLow" || parameter.id == "bandHigh"))
-                continue;
-            if (!notch && (parameter.id == "notchFrequency" || parameter.id == "notchQ"))
-                continue;
-            if (((band || bypass) && parameter.id == "cutoff")
-                || (!band && !notch && (parameter.id == "bandLow" || parameter.id == "bandHigh"))
-                || (bypass && parameter.id == "tapCount"))
-                continue;
-        }
-        QFormLayout *form = mainForm;
-        if (camera && !parameter.section.isEmpty()) {
-            form = openMvForms.value(parameter.section);
-            if (!form) {
-                auto *section = new QWidget(pane);
-                auto *sectionLayout = new QVBoxLayout(section);
-                sectionLayout->setContentsMargins(0, 0, 0, 0);
-                sectionLayout->setSpacing(2);
-                auto *toggle = new QToolButton(section);
-                toggle->setObjectName("openMvSection");
-                toggle->setText(parameter.section);
-                toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-                toggle->setCheckable(true);
-                toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-                const bool expanded = openMvExpanded.value(parameter.section, openMvForms.isEmpty());
-                toggle->setChecked(expanded);
-                toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
-                sectionLayout->addWidget(toggle);
-                auto *fields = new QWidget(section);
-                form = makeForm(fields);
-                openMvForms.insert(parameter.section, form);
-                sectionLayout->addWidget(fields);
-                fields->setVisible(expanded);
-                connect(toggle, &QToolButton::toggled, this, [this, toggle, fields, name = parameter.section](bool show) {
-                    openMvExpanded.insert(name, show);
-                    toggle->setArrowType(show ? Qt::DownArrow : Qt::RightArrow);
-                    fields->setVisible(show);
-                });
-                inspectorLayout->addWidget(section);
-            }
-        }
-        QWidget *formPane = form->parentWidget();
-        const QJsonValue current = node->parameters.value(parameter.id);
-        QWidget *editor = nullptr;
-        if (parameter.kind == ParameterKind::TextTemplate) {
-            editor = createTextTemplateEditor(formPane, *node, parameter);
-            form->addRow(new QLabel(parameter.label, formPane));
-            form->addRow(editor);
+        if (!camera || parameter.section.isEmpty()) {
+            addParameterEditor(parameterForm, *node, parameter);
             continue;
-        } else if (definition.id == "serial" && parameter.id == "baud") {
-            auto *baud = new WorkspaceComboBox(formPane);
-            baud->setEditable(true);
-            baud->setInsertPolicy(QComboBox::NoInsert);
-            auto *validator = new QIntValidator(parameter.minimum, parameter.maximum, baud);
-            QLocale baudLocale = QLocale::c();
-            baudLocale.setNumberOptions(QLocale::RejectGroupSeparator);
-            validator->setLocale(baudLocale);
-            baud->setValidator(validator);
-            for (int rate : {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000})
-                baud->addItem(QString::number(rate), rate);
-            baud->setCurrentIndex(baud->findData(current.toInt()));
-            baud->setEditText(QString::number(current.toInt()));
-            connect(baud, &QComboBox::activated, this, [this, id, baud](int row) { setParameter(id, "baud", baud->itemData(row).toInt()); });
-            connect(baud->lineEdit(), &QLineEdit::editingFinished, this, [this, id, baud] {
-                if (baud->lineEdit()->hasAcceptableInput())
-                    setParameter(id, "baud", baud->currentText().toInt());
-                else if (const Node *node = graph.node(id))
-                    baud->setEditText(QString::number(node->parameters.value("baud").toInt()));
-            });
-            editor = baud;
-        } else if (node->type == colorPickerType && parameter.id == colorPort) {
-            auto *line = new QLineEdit(canvas->colorPickerText(id, node->parameters.value(colorInputFormat).toString()), formPane);
-            connect(line, &QLineEdit::editingFinished, this, [this, id, line] {
-                const Node *picker = graph.node(id);
-                if (!picker)
-                    return;
-                const QString format = picker->parameters.value(colorInputFormat).toString();
-                const QColor color = parseColorText(line->text(), format);
-                if (!color.isValid()) {
-                    line->setText(canvas->colorPickerText(id, format));
-                    statusBar()->showMessage("颜色格式无效，请检查分量与取值范围。", 4500);
-                    return;
-                }
-                canvas->setColorPickerColor(id, color);
-            });
-            editor = line;
-        } else if (parameter.kind == ParameterKind::Color) {
-            auto *button = new QPushButton(formPane);
-            showColor(*button, QColor(current.toString()));
-            connect(button, &QPushButton::clicked, this, [this, id, key = parameter.id, button] {
-                const QPointer<QPushButton> editor(button);
-                const QColor color = QColorDialog::getColor(QColor(button->text()), this, "选择 RGB 颜色",
-                                                            QColorDialog::DontUseNativeDialog);
-                if (color.isValid() && editor) {
-                    setParameter(id, key, color.name());
-                    showColor(*editor, color);
-                }
-            });
-            editor = button;
-        } else if (parameter.kind == ParameterKind::Number) {
-            const double maximum = definition.scope && parameter.id == "triggerChannel"
-                ? scopeChannels(node->parameters) : parameter.maximum;
-            auto *number = new NumberEditor(parameter, maximum, current.toDouble(), formPane);
-            connect(number->spin, &QDoubleSpinBox::valueChanged, this, [this, id, key = parameter.id](double value) { setParameter(id, key, value); });
-            editor = number;
-        } else if (parameter.kind == ParameterKind::Path) {
-            auto *line = new QLineEdit(current.toString(), formPane);
-            connect(line, &QLineEdit::editingFinished, this, [this, id, parameter, line] {
-                if (const Node *node = graph.node(id)) {
-                    if (acceptsParameter(parameter, line->text()))
-                        setParameter(id, parameter.id, line->text());
-                    else
-                        line->setText(node->parameters.value(parameter.id).toString());
-                }
-            });
-            editor = line;
-        } else if (parameter.kind == ParameterKind::SerialPort) {
-            auto *row = new QWidget(formPane);
-            auto *layout = new QHBoxLayout(row);
-            layout->setContentsMargins(0, 0, 0, 0);
-            auto *combo = new WorkspaceComboBox(row);
-            combo->setObjectName("serialPortSelector");
-            combo->setAccessibleName(parameter.label);
-            combo->setEditable(true);
-            combo->setInsertPolicy(QComboBox::NoInsert);
-            combo->setEditText(current.toString());
-            combo->lineEdit()->setPlaceholderText(camera ? "留空自动检测" : "选择或输入端口名");
-            const auto scan = [combo, camera] {
-                const QString text = combo->currentText();
-                const QSignalBlocker hold(combo);
-                combo->clear();
-                const auto ports = availableSerialPorts(camera);
-                for (const QSerialPortInfo &port : ports) {
-                    combo->addItem(port.portName());
-                    combo->setItemData(combo->count() - 1, port.description(), Qt::ToolTipRole);
-                }
-                combo->setCurrentIndex(combo->findText(text));
-                combo->setEditText(text);
-            };
-            scan();
-            connect(combo, &QComboBox::currentTextChanged, this, [this, id, key = parameter.id](const QString &value) { setParameter(id, key, value); });
-            auto *refresh = new QPushButton("刷新", row);
-            connect(refresh, &QPushButton::clicked, this, scan);
-            layout->addWidget(combo, 1);
-            layout->addWidget(refresh);
-            editor = row;
-        } else {
-            auto *combo = new WorkspaceComboBox(formPane);
-            for (const ParameterChoice &choice : parameter.choices)
-                combo->addItem(choice.label, choice.value);
-            combo->setCurrentIndex(combo->findData(current.toString()));
-            connect(combo, &QComboBox::currentIndexChanged, this, [this, id, key = parameter.id, combo](int row) {
-                if (row >= 0)
-                    setParameter(id, key, combo->itemData(row).toString());
-            });
-            editor = combo;
         }
-        if (editor->objectName().isEmpty())
-            editor->setObjectName(parameter.id);
-        if (camera && !parameter.section.isEmpty())
-            editor->setProperty("openMvParameter", parameter.id);
-        editor->setAccessibleName(parameter.label);
-        editor->setEnabled(!runner.isOpen(id) || parameter.live);
-        form->addRow(parameter.label, editor);
+        if (openMvForms.contains(parameter.section))
+            continue;
+        auto *section = new QWidget(pane);
+        auto *layout = new QVBoxLayout(section);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(6);
+        auto *toggle = new QToolButton(section);
+        toggle->setObjectName("openMvSection");
+        toggle->setText(parameter.section);
+        toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        toggle->setCheckable(true);
+        toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        const bool expanded = openMvExpanded.value(parameter.section, openMvForms.isEmpty());
+        toggle->setChecked(expanded);
+        toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        layout->addWidget(toggle);
+        auto *fields = new QWidget(section);
+        openMvForms.insert(parameter.section, makeForm(fields));
+        layout->addWidget(fields);
+        fields->setVisible(expanded);
+        connect(toggle, &QToolButton::toggled, section, [this, id, toggle, fields](bool show) {
+            openMvExpanded.insert(toggle->text(), show);
+            toggle->setArrowType(show ? Qt::DownArrow : Qt::RightArrow);
+            fields->setVisible(show);
+            if (const Node *current = graph.node(id); show && current)
+                refreshParameterRows(*current);
+        });
+        inspectorLayout->addWidget(section);
     }
-    if (camera)
-        refreshOpenMvRows(*node);
+    if (definition.id == "serial")
+        createSerialControls(pane, *node);
+    refreshParameterRows(*node);
     inspectorLayout->addStretch();
 }
 
-void MainWindow::refreshOpenMvRows(const Node &node)
+void MainWindow::addParameterEditor(QFormLayout *form, const Node &node, const ParameterDefinition &parameter)
 {
     const auto &definition = *moduleDefinition(node.type);
-    const bool builtin = node.parameters.value("source") == "builtin";
-    for (auto *form : openMvForms) {
-        form->parentWidget()->parentWidget()->setVisible(builtin);
-        for (int index = 0; index < form->rowCount(); ++index) {
-            const auto *field = form->itemAt(index, QFormLayout::FieldRole);
-            if (!field || !field->widget())
+    const QUuid id = node.id;
+    QWidget *formPane = form->parentWidget();
+    const QJsonValue current = node.parameters.value(parameter.id);
+    QWidget *editor = nullptr;
+    if (parameter.kind == ParameterKind::TextTemplate) {
+        editor = createTextTemplateEditor(formPane, node, parameter);
+        form->addRow(new QLabel(parameter.label, formPane));
+        form->addRow(editor);
+        return;
+    } else if (definition.id == "serial" && parameter.id == "baud") {
+        auto *baud = new WorkspaceComboBox(formPane);
+        baud->setEditable(true);
+        baud->setInsertPolicy(QComboBox::NoInsert);
+        baud->lineEdit()->setInputMethodHints(Qt::ImhDigitsOnly);
+        baud->setCompleter(nullptr);
+        for (int rate : {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000})
+            baud->addItem(QString::number(rate), rate);
+        baud->setCurrentIndex(baud->findData(current.toInt()));
+        baud->setEditText(QString::number(current.toInt()));
+        connect(baud, &QComboBox::activated, this, [this, id, baud](int row) { setParameter(id, "baud", baud->itemData(row).toInt()); });
+        connect(baud->lineEdit(), &QLineEdit::editingFinished, this, [this, id, baud, parameter] {
+            const int rate = baud->currentText().toInt();
+            if (acceptsParameter(parameter, rate)) {
+                setParameter(id, "baud", rate);
+            } else if (const Node *current = graph.node(id)) {
+                baud->setEditText(QString::number(current->parameters.value("baud").toInt()));
+                statusBar()->showMessage("波特率超出范围，已恢复原值。", 4500);
+            }
+        });
+        editor = baud;
+    } else if (node.type == colorPickerType && parameter.id == colorPort) {
+        auto *line = new QLineEdit(canvas->colorPickerText(id, node.parameters.value(colorInputFormat).toString()), formPane);
+        connect(line, &QLineEdit::editingFinished, this, [this, id, line] {
+            const Node *picker = graph.node(id);
+            if (!picker)
+                return;
+            const QString format = picker->parameters.value(colorInputFormat).toString();
+            const QColor color = parseColorText(line->text(), format);
+            if (!color.isValid()) {
+                line->setText(canvas->colorPickerText(id, format));
+                statusBar()->showMessage("颜色格式无效，请检查分量与取值范围。", 4500);
+                return;
+            }
+            canvas->setColorPickerColor(id, color);
+        });
+        editor = line;
+    } else if (parameter.kind == ParameterKind::Color) {
+        auto *button = new QPushButton(formPane);
+        showColor(*button, QColor(current.toString()));
+        connect(button, &QPushButton::clicked, this, [this, id, key = parameter.id, button] {
+            const QPointer<QPushButton> editor(button);
+            const QColor color = QColorDialog::getColor(QColor(button->text()), this, "选择 RGB 颜色",
+                                                        QColorDialog::DontUseNativeDialog);
+            if (color.isValid() && editor) {
+                setParameter(id, key, color.name());
+                showColor(*editor, color);
+            }
+        });
+        editor = button;
+    } else if (parameter.kind == ParameterKind::Number) {
+        const double maximum = definition.scope && parameter.id == "triggerChannel"
+            ? scopeChannels(node.parameters) : parameter.maximum;
+        auto *number = new NumberEditor(parameter, maximum, current.toDouble(), formPane);
+        if (definition.id == openMvType && parameter.id == "previewJpegQuality")
+            number->spin->setSpecialValueText("自动");
+        if (definition.id == openMvType && parameter.id == "captureFps")
+            number->spin->setSpecialValueText("默认");
+        if (definition.id == "spectrum" && parameter.id == "spectrumChannel")
+            number->spin->setSpecialValueText("全部");
+        if (definition.id == "spectrum" && parameter.id == "maxFrequency")
+            number->spin->setSpecialValueText("自动");
+        connect(number->spin, &QDoubleSpinBox::valueChanged, this, [this, id, key = parameter.id](double value) { setParameter(id, key, value); });
+        editor = number;
+    } else if (parameter.kind == ParameterKind::Path) {
+        auto *line = new QLineEdit(current.toString(), formPane);
+        connect(line, &QLineEdit::editingFinished, this, [this, id, parameter, line] {
+            if (const Node *stored = graph.node(id)) {
+                if (acceptsParameter(parameter, line->text()))
+                    setParameter(id, parameter.id, line->text());
+                else
+                    line->setText(stored->parameters.value(parameter.id).toString());
+            }
+        });
+        editor = line;
+    } else if (parameter.kind == ParameterKind::SerialPort) {
+        auto *combo = new PortSelector(definition.id == openMvType, formPane);
+        combo->setEditText(current.toString());
+        connect(combo, &QComboBox::currentTextChanged, this, [this, id, key = parameter.id](const QString &text) {
+            setParameter(id, key, text);
+            if (serialSend && inspectedNode == id) {
+                if (auto *toggle = inspectorDock->findChild<QPushButton *>("serialToggle"))
+                    toggle->setEnabled(!text.trimmed().isEmpty());
+            }
+        });
+        editor = combo;
+    } else {
+        auto *combo = new WorkspaceComboBox(formPane);
+        for (const ParameterChoice &choice : parameter.choices)
+            combo->addItem(choice.label, choice.value);
+        combo->setCurrentIndex(combo->findData(current.toString()));
+        connect(combo, &QComboBox::currentIndexChanged, this, [this, id, key = parameter.id, combo](int row) {
+            if (row >= 0)
+                setParameter(id, key, combo->itemData(row).toString());
+        });
+        editor = combo;
+    }
+    if (editor->objectName().isEmpty())
+        editor->setObjectName(parameter.id);
+    editor->setProperty("parameterId", parameter.id);
+    editor->setAccessibleName(parameter.label);
+    editor->setEnabled(!runner.isOpen(id) || parameter.live);
+    form->addRow(parameter.label, editor);
+    if (auto *label = qobject_cast<QLabel *>(form->labelForField(editor)))
+        label->setWordWrap(true);
+}
+
+void MainWindow::refreshParameterRows(const Node &node)
+{
+    if (!parameterForm)
+        return;
+    const auto &settings = node.parameters;
+    if (node.type == openMvType) {
+        const auto &definition = *moduleDefinition(node.type);
+        const bool builtin = settings.value("source") == "builtin";
+        for (auto it = openMvForms.cbegin(); it != openMvForms.cend(); ++it) {
+            QFormLayout *form = it.value();
+            auto *fields = form->parentWidget();
+            fields->parentWidget()->setVisible(builtin);
+            if (!builtin || fields->isHidden())
                 continue;
-            auto *editor = field->widget();
-            const auto *parameter = parameterDefinition(definition, editor->property("openMvParameter").toString());
-            if (parameter)
-                form->setRowVisible(index, openMvParameterVisible(*parameter, node.parameters));
+            // Collapsed sensor groups can contain dozens of editors. Build them on first expansion.
+            if (!form->rowCount()) {
+                for (const auto &parameter : definition.parameters) {
+                    if (parameter.section == it.key())
+                        addParameterEditor(form, node, parameter);
+                }
+            }
+            for (int row = 0; row < form->rowCount(); ++row) {
+                const auto key = form->itemAt(row, QFormLayout::FieldRole)->widget()->property("parameterId").toString();
+                if (const auto *parameter = parameterDefinition(definition, key))
+                    form->setRowVisible(row, openMvParameterVisible(*parameter, settings));
+            }
         }
+        return;
+    }
+    if (node.type != "filter" && node.type != "spectrum" && node.type != "scope")
+        return;
+
+    const bool stream = node.type == "filter" && settings.value("processType") == "stream";
+    const auto mode = settings.value("filterMode");
+    const bool band = mode == "bandpass" || mode == "bandstop";
+    const bool fir = mode != "notch" && mode != "bypass";
+    for (int row = 0; row < parameterForm->rowCount(); ++row) {
+        const auto *field = parameterForm->itemAt(row, QFormLayout::FieldRole);
+        const auto key = field->widget()->property("parameterId").toString();
+        bool visible = true;
+        if (node.type == "scope") {
+            if (key == "voltsPerDivision" || key == "verticalOffset")
+                visible = settings.value("verticalMode") == "manual";
+            if (key == "triggerChannel")
+                visible = scopeChannels(settings) > 1;
+        } else if (key == "channels") {
+            visible = stream || settings.value("inputLayout") == "ports";
+        } else if (node.type == "filter") {
+            if (key == "encoding" || key == "sampleRate")
+                visible = stream;
+            else if (key == "cutoff")
+                visible = fir && !band;
+            else if (key == "bandLow" || key == "bandHigh")
+                visible = band;
+            else if (key == "tapCount")
+                visible = fir;
+            else if (key == "notchFrequency" || key == "notchQ")
+                visible = mode == "notch";
+        }
+        parameterForm->setRowVisible(row, visible);
     }
 }
 
@@ -1267,15 +1359,18 @@ QWidget *MainWindow::createTextTemplateEditor(QWidget *parent, const Node &node,
         if (!current)
             return;
         const QString text = editor->toPlainText();
-        const bool modified = text != current->parameters.value(key).toString();
-        if (modified)
+        const bool changed = text != current->parameters.value(key).toString();
+        const bool wasEmpty = textTemplateDrafts.isEmpty();
+        if (changed)
             textTemplateDrafts.insert(id, text);
         else
             textTemplateDrafts.remove(id);
-        const bool canSend = !modified && !modulePorts(*moduleDefinition(current->type), current->parameters, true).isEmpty();
+        if (wasEmpty != textTemplateDrafts.isEmpty())
+            updateTitle();
+        const bool canSend = !changed && !modulePorts(*moduleDefinition(current->type), current->parameters, true).isEmpty();
         limitMessage->setVisible(text.size() > limit);
         apply->setText(canSend ? "重新输出" : "应用");
-        apply->setEnabled((modified && text.size() <= limit) || canSend);
+        apply->setEnabled((changed && text.size() <= limit) || canSend);
     };
     connect(editor, &QPlainTextEdit::textChanged, this, refresh);
     connect(apply, &QPushButton::clicked, this, [this, id, key, editor, refresh] {
@@ -1317,7 +1412,36 @@ void MainWindow::createSerialControls(QWidget *pane, const Node &node)
     toggle->setProperty("portOpen", portOpen);
     connect(toggle, &QPushButton::clicked, this, [this, id] { toggleDevice(id); });
     layout->addWidget(toggle);
-    layout->addWidget(wrappedLabel("接收预览", section));
+    toggle->setEnabled(portOpen || !node.parameters.value("port").toString().trimmed().isEmpty());
+
+    const auto choice = [this, section, &node, id](const QString &key) {
+        const auto &parameter = *parameterDefinition(*moduleDefinition(node.type), key);
+        auto *combo = new WorkspaceComboBox(section);
+        combo->setObjectName(key);
+        combo->setAccessibleName(parameter.label);
+        combo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        for (const auto &option : parameter.choices) {
+            const QString label = option.value == "hex" ? "HEX" : option.value == "text" ? "UTF-8" : option.label;
+            combo->addItem(label, option.value);
+        }
+        combo->setCurrentIndex(combo->findData(node.parameters.value(key).toString()));
+        combo->setToolTip(parameter.label);
+        connect(combo, &QComboBox::currentIndexChanged, this, [this, combo, id, key] {
+            setParameter(id, key, combo->currentData().toString());
+        });
+        return combo;
+    };
+    auto *receive = new QHBoxLayout;
+    receive->addWidget(new QLabel("接收", section));
+    receive->addWidget(choice("rxFormat"), 1);
+    serialClear = new QPushButton("清空", section);
+    serialClear->setAccessibleName("清空预览");
+    connect(serialClear, &QPushButton::clicked, this, [this, id] {
+        serialHistory.remove(id);
+        refreshSerialPreview();
+    });
+    receive->addWidget(serialClear);
+    layout->addLayout(receive);
     const QFont terminalFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     serialPreview = new QPlainTextEdit(section);
     serialPreview->setObjectName("serialPreview");
@@ -1325,8 +1449,13 @@ void MainWindow::createSerialControls(QWidget *pane, const Node &node)
     serialPreview->setFont(terminalFont);
     serialPreview->setReadOnly(true);
     serialPreview->setPlaceholderText("等待串口数据");
-    serialPreview->setFixedHeight(102);
+    serialPreview->setFixedHeight(94);
     layout->addWidget(serialPreview);
+    auto *transmit = new QHBoxLayout;
+    transmit->addWidget(new QLabel("发送", section));
+    transmit->addWidget(choice("txFormat"), 1);
+    transmit->addWidget(choice("lineEnding"), 1);
+    layout->addLayout(transmit);
     serialInput = new QPlainTextEdit(section);
     serialInput->setObjectName("serialInput");
     serialInput->setAccessibleName("手动发送内容");
@@ -1335,29 +1464,33 @@ void MainWindow::createSerialControls(QWidget *pane, const Node &node)
     serialInput->setPlainText(serialDrafts.value(id));
     connect(serialInput, &QPlainTextEdit::textChanged, this, [this, id, input = serialInput] {
         serialDrafts.insert(id, input->toPlainText());
+        updateSerialActions();
     });
     layout->addWidget(serialInput);
 
-    auto *actions = new QHBoxLayout;
-    auto *send = new QPushButton("手动发送", section);
-    send->setObjectName("serialSendButton");
-    send->setEnabled(portOpen);
-    connect(send, &QPushButton::clicked, this, [this, id, input = serialInput] {
+    serialSend = new QPushButton("手动发送", section);
+    serialSend->setObjectName("serialSendButton");
+    connect(serialSend, &QPushButton::clicked, this, [this, id, input = serialInput] {
         QString message;
         if (runner.sendManual(id, input->toPlainText(), message))
             message = "数据已加入串口发送队列。";
         statusBar()->showMessage(message, 6000);
     });
-    auto *clear = new QPushButton("清空预览", section);
-    connect(clear, &QPushButton::clicked, this, [this, id] {
-        serialHistory.remove(id);
-        refreshSerialPreview();
-    });
-    actions->addWidget(send);
-    actions->addWidget(clear);
-    layout->addLayout(actions);
+    layout->addWidget(serialSend);
     inspectorLayout->addWidget(section);
+    updateSerialActions();
     refreshSerialPreview();
+}
+
+void MainWindow::updateSerialActions()
+{
+    const Node *node = graph.node(inspectedNode);
+    if (!node || !serialSend)
+        return;
+    const bool hex = node->parameters.value("txFormat") == "hex";
+    serialInput->setPlaceholderText(hex ? "01 A0 FF" : "");
+    serialSend->setEnabled(runner.isOpen(inspectedNode)
+        && (!serialInput->document()->isEmpty() || node->parameters.value("lineEnding") != "none"));
 }
 
 void MainWindow::createFileControls(QWidget *pane, const Node &node)
@@ -1452,9 +1585,9 @@ void MainWindow::createRecorderControls(QWidget *pane, const QUuid &id)
     state->addWidget(follow);
     layout->addLayout(state);
 
-    auto *fit = new QPushButton("显示全部数据", section);
+    auto *fit = new QPushButton("显示全部", section);
     fit->setObjectName("fitRecording");
-    fit->setToolTip("显示当前全部记录并暂停跟随。");
+    fit->setToolTip("显示全部数据并暂停跟随");
     connect(fit, &QPushButton::clicked, canvas, [this, id] { canvas->fitRecording(id); });
     auto *clear = new QPushButton("清除记录", section);
     clear->setObjectName("clearRecording");
@@ -1492,11 +1625,10 @@ void MainWindow::createRecorderControls(QWidget *pane, const QUuid &id)
     csvActions->addWidget(saveCsv, 1);
     csvActions->addWidget(more);
     layout->addLayout(csvActions);
-    layout->addWidget(wrappedLabel("轴区滚轮缩放，Shift + 滚轮或左键拖动平移。图内悬停可查看附近样本。", section));
 
     const bool destinationAvailable = !linkedDestination || !csvPath.isEmpty();
     const auto update = [samples, fit, clear, saveCsv, more, destinationAvailable](qint64 count) {
-        samples->setText(QString("已记录 %1 个样本").arg(QLocale().toString(count)));
+        samples->setText(QString("%1 个样本").arg(QLocale().toString(count)));
         fit->setEnabled(count > 0);
         clear->setEnabled(count > 0);
         saveCsv->setEnabled(count > 0 && destinationAvailable);
@@ -1577,12 +1709,16 @@ void MainWindow::saveRecordingCsv(const QUuid &id, bool saveAs)
     });
     activeCsvDestinations.insert(destination);
     worker->setParent(this);
-    connect(worker, &QThread::finished, this, [this, result, destination, id, path, target, reportError, linkedDestination] {
+    connect(worker, &QThread::finished, this, [this, result, destination, id, path, target, reportError, linkedDestination,
+                                             generation = projectGeneration] {
         activeCsvDestinations.remove(destination);
         if (!result->success) {
             reportError(result->error);
             return;
         }
+        // A reopened project may reuse the very same node IDs.
+        if (generation != projectGeneration)
+            return;
         if (const Node *current = graph.node(id); !linkedDestination && current && current->parameters.value("csvPath").toString() != path)
             setParameter(id, "csvPath", path);
         if (id == inspectedNode)
@@ -1635,6 +1771,7 @@ void MainWindow::refreshSerialPreview()
     const Node *node = graph.node(inspectedNode);
     if (!node || !serialPreview || !serialInput)
         return;
+    serialClear->setEnabled(!serialHistory.value(inspectedNode).isEmpty());
     const bool hex = node->parameters.value("rxFormat").toString() == "hex";
     const QString preview = formatSerialOutput(serialHistory.value(inspectedNode), hex);
     QScrollBar *scroll = serialPreview->verticalScrollBar();
@@ -1642,8 +1779,6 @@ void MainWindow::refreshSerialPreview()
     const bool follow = oldPosition == scroll->maximum();
     serialPreview->setPlainText(preview);
     scroll->setValue(follow ? scroll->maximum() : oldPosition);
-    serialInput->setPlaceholderText(node->parameters.value("txFormat").toString() == "hex"
-        ? "输入 HEX，例如 01 A0 FF" : "输入要发送的文本");
 }
 
 void MainWindow::setParameter(const QUuid &id, const QString &parameter, const QJsonValue &value)
@@ -1675,14 +1810,13 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
             static_cast<NumberEditor *>(trigger->parentWidget())->updateButtons();
         }
     }
-    if (parameter == "rxFormat" || parameter == "txFormat")
+    if (inspectedNode == id && parameter == "rxFormat")
         refreshSerialPreview();
-    const bool changesInspectorFields = ((node.type == "spectrum" || node.type == "filter") && parameter == "inputLayout")
-        || (node.type == "filter" && parameter == "filterMode");
-    if (inspectedNode == id && node.type == "openmv")
-        refreshOpenMvRows(node);
-    if (inspectedNode == id && changesInspectorFields)
-        QTimer::singleShot(0, this, [this, id] { if (id == inspectedNode) refreshInspector(); });
+    if (inspectedNode == id && (parameter == "txFormat" || parameter == "lineEnding"))
+        updateSerialActions();
+    if (inspectedNode == id && (node.type == openMvType || parameter == "inputLayout"
+        || parameter == "processType" || parameter == "filterMode" || parameter == "verticalMode" || parameter == "channels"))
+        refreshParameterRows(node);
     if (!removed.isEmpty()) {
         runner.sync(graph);
         statusBar()->showMessage(QString("端口已变更，已移除 %1 条连线。").arg(removed.size()), 6500);
@@ -1710,8 +1844,14 @@ void MainWindow::toggleDevice(const QUuid &id)
 void MainWindow::commitInspectorEdits()
 {
     QWidget *focused = QApplication::focusWidget();
-    if (focused && inspectorDock->isAncestorOf(focused))
+    if (focused && inspectorDock->isAncestorOf(focused)
+        && (qobject_cast<QLineEdit *>(focused) || qobject_cast<QAbstractSpinBox *>(focused)
+            || qobject_cast<QComboBox *>(focused))) {
+        const QPointer<QWidget> editor(focused);
         canvas->setFocus(Qt::OtherFocusReason);
+        if (editor && editor->isVisible() && editor->isEnabled())
+            editor->setFocus(Qt::OtherFocusReason);
+    }
 }
 
 void MainWindow::showFailure(const QUuid &id, const QString &message)
@@ -1723,6 +1863,7 @@ void MainWindow::showFailure(const QUuid &id, const QString &message)
 
 void MainWindow::setProject(Graph next, const QString &path)
 {
+    ++projectGeneration;
     runner.reset();
     recordingFileDestinations.clear();
     serialHistory.clear();
@@ -1733,7 +1874,7 @@ void MainWindow::setProject(Graph next, const QString &path)
     modified = false;
     updateTitle();
     canvas->rebuild();
-    runner.sync(graph);
+    syncGraph();
     canvas->fitGraph();
     refreshInspector();
     canvas->setFocus();
@@ -1754,7 +1895,12 @@ void MainWindow::openProject(const QString &path)
         QMessageBox::warning(this, "无法打开工程", error);
         return;
     }
+    commitInspectorEdits();
+    const bool hadEdits = modified;
     if (confirmReplace()) {
+        // Saving in the prompt may have just replaced the file we parsed above.
+        if (hadEdits && !modified && QFileInfo(path) == QFileInfo(projectPath))
+            opened = graph;
         setProject(std::move(opened), QFileInfo(path).absoluteFilePath());
         statusBar()->showMessage("工程已打开", 3200);
     }
@@ -1847,21 +1993,38 @@ bool MainWindow::saveProject(bool saveAs)
     projectPath = QFileInfo(path).absoluteFilePath();
     modified = false;
     updateTitle();
-    statusBar()->showMessage("工程已保存", 3200);
+    statusBar()->showMessage(textTemplateDrafts.isEmpty() ? "工程已保存"
+        : QString("工程已保存，%1 份未应用的模板草稿未写入").arg(textTemplateDrafts.size()), 4500);
     return true;
 }
 
 bool MainWindow::confirmReplace()
 {
-    if (!modified)
+    commitInspectorEdits();
+    const bool drafts = !textTemplateDrafts.isEmpty();
+    if (!modified && !drafts)
         return true;
-    QMessageBox dialog(QMessageBox::Question, "保存工程", "当前工程有未保存的改动。", QMessageBox::NoButton, this);
-    QPushButton *save = dialog.addButton("保存", QMessageBox::AcceptRole);
-    QPushButton *discard = dialog.addButton("放弃改动", QMessageBox::DestructiveRole);
-    dialog.addButton("取消", QMessageBox::RejectRole);
-    dialog.setDefaultButton(save);
+    const QString prompt = drafts ? QString("有 %1 份模板草稿尚未应用。").arg(textTemplateDrafts.size())
+                                  : QString("当前工程有未保存的改动。");
+    QMessageBox dialog(QMessageBox::Question, "保存工程", prompt, QMessageBox::NoButton, this);
+    QPushButton *save = nullptr;
+    if (modified)
+        save = dialog.addButton(drafts ? "保存工程并放弃草稿" : "保存", QMessageBox::AcceptRole);
+    auto *discard = dialog.addButton(drafts ? (modified ? "放弃全部改动" : "放弃草稿") : "放弃改动",
+                                     QMessageBox::DestructiveRole);
+    auto *cancel = dialog.addButton(drafts ? "返回编辑" : "取消", QMessageBox::RejectRole);
+    dialog.setDefaultButton(drafts ? cancel : save);
+    dialog.setEscapeButton(cancel);
     dialog.exec();
-    return dialog.clickedButton() == discard || (dialog.clickedButton() == save && saveProject());
+    if (dialog.clickedButton() == discard)
+        return true;
+    if (save && dialog.clickedButton() == save)
+        return saveProject();
+    if (!textTemplateDrafts.isEmpty()) {
+        const auto id = textTemplateDrafts.contains(inspectedNode) ? inspectedNode : textTemplateDrafts.constBegin().key();
+        focusTextEditor(id);
+    }
+    return false;
 }
 
 void MainWindow::markModified()
@@ -1877,10 +2040,10 @@ void MainWindow::updateTitle()
     const QString name = projectPath.isEmpty() ? QString("未命名工程") : QFileInfo(projectPath).completeBaseName();
     const QString appName = QApplication::applicationDisplayName();
     setWindowTitle(QString("%1[*]  |  %2").arg(name, appName));
-    setWindowModified(modified);
+    setWindowModified(modified || !textTemplateDrafts.isEmpty());
 #ifdef Q_OS_WIN
     if (workspaceTitle)
-        workspaceTitle->setText(name + (modified ? " *" : "") + "  ·  " + appName);
+        workspaceTitle->setText(name + (isWindowModified() ? " *" : "") + "  ·  " + appName);
 #endif
 }
 

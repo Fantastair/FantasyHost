@@ -19,6 +19,7 @@ class QFormLayout;
 class QLabel;
 class QListWidget;
 class QPlainTextEdit;
+class QScrollArea;
 class QPushButton;
 class QToolButton;
 class QVBoxLayout;
@@ -61,7 +62,10 @@ private:
     void applyAppearancePreference();
     void refreshAppearance();
     void refreshInspector();
-    void refreshOpenMvRows(const Node &node);
+    void focusTextEditor(const QUuid &id);
+    void addParameterEditor(QFormLayout *form, const Node &node, const ParameterDefinition &parameter);
+    void refreshParameterRows(const Node &node);
+    void syncGraph();
     void createSerialControls(QWidget *pane, const Node &node);
     void createFileControls(QWidget *pane, const Node &node);
     void createWebApiControls(QWidget *pane, const Node &node);
@@ -73,6 +77,7 @@ private:
     void saveRecordingCsv(const QUuid &id, bool saveAs);
     QWidget *createTextTemplateEditor(QWidget *parent, const Node &node, const ParameterDefinition &parameter);
     void refreshSerialPreview();
+    void updateSerialActions();
     void commitInspectorEdits();
     void setParameter(const QUuid &id, const QString &parameter, const QJsonValue &value);
     void toggleDevice(const QUuid &id);
@@ -91,7 +96,9 @@ private:
     Canvas *canvas;
     QListWidget *library = nullptr;
     QDockWidget *inspectorDock = nullptr;
+    QScrollArea *inspectorScroll = nullptr;
     QVBoxLayout *inspectorLayout = nullptr;
+    QFormLayout *parameterForm = nullptr;
     QLabel *nodeStatus = nullptr;
     QLabel *zoomStatus = nullptr;
 #ifdef Q_OS_WIN
@@ -104,6 +111,8 @@ private:
 #endif
     QPlainTextEdit *serialPreview = nullptr;
     QPlainTextEdit *serialInput = nullptr;
+    QPushButton *serialSend = nullptr;
+    QPushButton *serialClear = nullptr;
     QPlainTextEdit *textDisplayPreview = nullptr;
     QHash<QUuid, QByteArray> serialHistory;
     QHash<QUuid, QString> serialDrafts;
@@ -113,6 +122,7 @@ private:
     QSet<QString> activeCsvDestinations;
     QHash<QUuid, QString> recordingFileDestinations;
     QTimer serialPreviewTimer;
+    quint64 projectGeneration = 0;
     QUuid inspectedNode;
     QString projectPath;
     QString recordingExportDirectory;

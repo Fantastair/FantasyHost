@@ -12,6 +12,7 @@
 #include "webapi.h"
 
 #include <QSerialPort>
+#include <QTimer>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -24,6 +25,9 @@ class SerialTransceiver final : public Module {
 public:
     explicit SerialTransceiver(ModuleCallbacks callbacks) : Module(std::move(callbacks))
     {
+        countTimer.setSingleShot(true);
+        countTimer.setInterval(80);
+        QObject::connect(&countTimer, &QTimer::timeout, &serial, [this] { reportCounts(); });
         QObject::connect(&serial, &QSerialPort::readyRead, &serial, [this] {
             const QByteArray bytes = serial.readAll();
             if (bytes.isEmpty())
@@ -31,11 +35,13 @@ public:
             rx += bytes.size();
             io.received(bytes);
             io.publish("out", bytes);
-            reportCounts();
+            if (!countTimer.isActive())
+                countTimer.start();
         });
         QObject::connect(&serial, &QSerialPort::bytesWritten, &serial, [this](qint64 count) {
             tx += count;
-            reportCounts();
+            if (!countTimer.isActive())
+                countTimer.start();
         });
         QObject::connect(&serial, &QSerialPort::errorOccurred, &serial, [this](QSerialPort::SerialPortError code) {
             if (code != QSerialPort::NoError)
@@ -71,6 +77,7 @@ public:
     {
         if (serial.isOpen())
             serial.close();
+        countTimer.stop();
     }
 
     void receive(const QString &, const Packet &packet) override
@@ -108,6 +115,7 @@ private:
         io.report(QString("%1  ·  收 %2 B  /  发 %3 B").arg(serial.portName()).arg(rx).arg(tx));
     }
 
+    QTimer countTimer;
     QSerialPort serial;
     qint64 rx = 0;
     qint64 tx = 0;
@@ -562,11 +570,8 @@ QString formatSerialOutput(const QByteArray &bytes, bool hex)
 {
     if (!hex)
         return QString::fromUtf8(bytes);
-    QByteArray lines;
-    for (qsizetype offset = 0; offset < bytes.size(); offset += 16) {
-        if (offset)
-            lines.append('\n');
-        lines += bytes.mid(offset, 16).toHex(' ').toUpper();
-    }
+    QByteArray lines = bytes.toHex(' ').toUpper();
+    for (qsizetype i = 16 * 3 - 1; i < lines.size(); i += 16 * 3)
+        lines[i] = '\n';
     return QString::fromLatin1(lines);
 }

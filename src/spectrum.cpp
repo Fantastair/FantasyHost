@@ -272,7 +272,7 @@ ModuleDefinition spectrumDefinition()
         {}, {}, {
             choice("inputLayout", "输入布局", "frame", {{"frame", "合并多通道"}, {"ports", "逐通道接线"}}, true),
             {"channels", "独立输入数", ParameterKind::Number, 2, 1, maxScopeChannels, 0, true, true, {}},
-            {"spectrumChannel", "显示通道 (0 = 全部)", ParameterKind::Number, 0, 0, maxScopeChannels, 0, true, false, {}},
+            {"spectrumChannel", "显示通道", ParameterKind::Number, 0, 0, maxScopeChannels, 0, true, false, {}},
             choice("fftSize", "FFT 点数", "auto", {{"auto", "自动"}, {"256", "256"}, {"512", "512"},
                 {"1024", "1024"}, {"2048", "2048"}, {"4096", "4096"}, {"8192", "8192"}, {"16384", "16384"},
                 {"32768", "32768"}, {"65536", "65536"}}),

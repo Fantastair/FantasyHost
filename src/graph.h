@@ -61,6 +61,8 @@ public:
     bool insertGraph(const Graph &source, QPointF topLeft, QList<QUuid> *added, QString &error);
 
 private:
+    QByteArray toJson(const QList<QUuid> *selection) const;
+    QString topologyError() const;
     bool conflictsWithInput(const Connection &existing, const Endpoint &from, const Endpoint &to) const;
     QMap<QUuid, Node> nodes_;
     QMap<QUuid, Connection> connections_;

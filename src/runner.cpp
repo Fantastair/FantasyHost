@@ -6,6 +6,7 @@
 
 #include <QSet>
 #include <QTimer>
+#include <array>
 
 GraphRunner::GraphRunner(QObject *parent) : QObject(parent) {}
 
@@ -34,6 +35,10 @@ void GraphRunner::sync(const Graph &graph)
             add(node);
     }
 
+    // Adding or removing an isolated node leaves the shared connection map intact.
+    if (connections.isSharedWith(graph.connections()))
+        return;
+
     QMultiHash<QUuid, QString> inputsToReset;
     QList<Connection> connectionsToReplay;
     const auto addEndpoint = [](QMultiHash<QUuid, QString> &endpoints, const Endpoint &endpoint) {
@@ -41,11 +46,12 @@ void GraphRunner::sync(const Graph &graph)
             endpoints.insert(endpoint.node, endpoint.port);
     };
     // Install routes before resetting inputs, since a reset can propagate through a filter.
-    for (const Connection &edge : connections) {
+    for (const Connection &edge : std::as_const(connections)) {
         if (!graph.connections().contains(edge.id) && !fileWriters.contains(edge.to.node))
             addEndpoint(inputsToReset, edge.to);
     }
     routes.clear();
+    routes.reserve(graph.connections().size());
     QMap<QUuid, Connection> nextFileWriters;
     QSet<QUuid> waveformSources;
     for (const Connection &edge : graph.connections()) {
@@ -110,15 +116,16 @@ void GraphRunner::add(const Node &node)
 
 void GraphRunner::reset()
 {
+    // Closing a device can clear outputs. Never propagate those into a closing graph.
+    routes.clear();
+    pending.clear();
     for (auto &entry : modules) {
         entry.second.active = false;
         entry.second.module->close();
     }
     modules.clear();
     connections.clear();
-    routes.clear();
     fileWriters.clear();
-    pending.clear();
     statuses.clear();
 }
 
@@ -231,16 +238,21 @@ bool GraphRunner::hasWaveformReceivers(const QUuid &id) const
 
 void GraphRunner::publishWaveform(const QUuid &id, const WaveformPacket &packet)
 {
-    QSet<QString> outputs;
+    // Reuse the connected port IDs and build each channel view only once per frame.
+    bool bundled = false;
+    std::array<QString, maxScopeChannels> outputs;
     const auto range = routes.equal_range(id);
-    for (auto route = range.first; route != range.second; ++route)
-        outputs.insert(route->from.port);
-    if (outputs.contains(waveformViewportPort))
+    for (auto route = range.first; route != range.second; ++route) {
+        if (route->from.port == waveformViewportPort)
+            bundled = true;
+        else if (const int channel = channelPortIndex(route->from.port); channel >= 0)
+            outputs[channel] = route->from.port;
+    }
+    if (bundled)
         publish(id, waveformViewportPort, packet);
     for (int channel = 0; channel < maxScopeChannels; ++channel) {
-        const QString port = channelPortId(channel);
-        if (outputs.contains(port))
-            publish(id, port, packet ? packet->singleChannel(channel) : WaveformPacket{});
+        if (!outputs[channel].isEmpty())
+            publish(id, outputs[channel], packet ? packet->singleChannel(channel) : WaveformPacket{});
     }
 }
 

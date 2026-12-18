@@ -54,7 +54,7 @@ add_library(FantasyHostCore STATIC
     src/webapisettings.cpp
     src/theme.cpp src/theme.h
     src/canvas.cpp src/canvas.h
-    src/window.cpp src/window.h
+    src/window.cpp src/window.h src/inspectorfield.h
 )
 add_library(FantasyHost::Host ALIAS FantasyHostCore)
 target_compile_features(FantasyHostCore PUBLIC cxx_std_17)
@@ -81,14 +81,23 @@ if(PROJECT_IS_TOP_LEVEL)
         add_executable(FantasyHostTests tests/regression.cpp)
         target_link_libraries(FantasyHostTests PRIVATE FantasyHost::Host)
         add_test(NAME FantasyHostRegression COMMAND FantasyHostTests)
+        add_executable(FantasyHostCanvasTests tests/canvas.cpp)
+        target_link_libraries(FantasyHostCanvasTests PRIVATE FantasyHost::Host)
+        add_test(NAME FantasyHostCanvas COMMAND FantasyHostCanvasTests)
+        find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
+        add_executable(FantasyHostWindowTests tests/window.cpp)
+        target_link_libraries(FantasyHostWindowTests PRIVATE FantasyHost::Host Qt6::Test)
+        add_test(NAME FantasyHostWindow COMMAND FantasyHostWindowTests)
+        set(host_tests FantasyHostRegression FantasyHostCanvas FantasyHostWindow)
+        set_tests_properties(${host_tests} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
         if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
             # CTest may run outside the shell used to configure the Qt kit.
             if(MINGW)
                 get_filename_component(mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-                set_property(TEST FantasyHostRegression APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                set_property(TEST ${host_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:${mingw_bin}")
             endif()
-            set_property(TEST FantasyHostRegression APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            set_property(TEST ${host_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         endif()
     endif()
@@ -119,6 +128,16 @@ endif()
 qt_add_executable(FantasyHost WIN32 MACOSX_BUNDLE src/main.cpp)
 target_link_libraries(FantasyHost PRIVATE FantasyHost::Host)
 fantasyhost_set_icon(FantasyHost icons/FantasyHost)
+if(PROJECT_IS_TOP_LEVEL AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # Prefer compact code for controls and the HTTP server. Keep rendering, DSP and codecs speed-optimized.
+    set_property(SOURCE src/window.cpp src/theme.cpp src/openmvsettings.cpp src/webapisettings.cpp src/webapi.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:/Os>")
+elseif(PROJECT_IS_TOP_LEVEL AND MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Discard unused sections and strip symbols before signing the executable.
+    target_compile_options(FantasyHostCore PRIVATE
+        "$<$<CONFIG:Release,MinSizeRel>:-ffunction-sections;-fdata-sections>")
+    target_link_options(FantasyHost PRIVATE "$<$<CONFIG:Release,MinSizeRel>:-s;LINKER:--gc-sections>")
+endif()
 if(APPLE)
     set_target_properties(FantasyHost PROPERTIES
         MACOSX_BUNDLE_GUI_IDENTIFIER io.github.fantastair.FantasyHost
@@ -166,6 +185,14 @@ if(WIN32 AND Qt6_VERSION VERSION_GREATER_EQUAL 6.8)
         --skip-plugin-types generic,networkinformation,tls
         --include-plugins qjpeg
     )
+    if(PROJECT_IS_TOP_LEVEL AND MSVC)
+        # Ship the runtime DLLs beside the app. Leave deployment to Qt if CMake
+        # cannot find the redistributable for the selected toolset.
+        include(InstallRequiredSystemLibraries)
+        if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS AND NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP)
+            list(PREPEND deploy_options NO_COMPILER_RUNTIME)
+        endif()
+    endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND Qt6_VERSION VERSION_GREATER_EQUAL 6.8)
     set(deploy_options DEPLOY_TOOL_OPTIONS -codesign=-)
 endif()

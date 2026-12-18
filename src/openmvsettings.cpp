@@ -100,7 +100,7 @@ QList<ParameterDefinition> openMvParameters()
             {"GRAYSCALE", "灰度"}, {"BAYER", "Bayer"}, {"YUV422", "YUV422"}, {"JPEG", "传感器 JPEG"}}, imageSection),
         choice("resolution", "分辨率", "QVGA", sizes, imageSection),
         number("jpegQuality", "传感器 JPEG 质量", 60, 0, 100, imageSection),
-        number("previewJpegQuality", "输出 JPEG 质量（0 自动）", 0, 0, 100, imageSection),
+        number("previewJpegQuality", "输出 JPEG 质量", 0, 0, 100, imageSection),
         number("captureFps", "传感器帧率上限 (fps)", 0, 0, 120, imageSection),
         number("captureDelay", "帧间等待 (ms)", 30, 0, 2000, imageSection),
         number("warmUp", "画面稳定时间 (ms)", 300, 0, 10000, imageSection),
