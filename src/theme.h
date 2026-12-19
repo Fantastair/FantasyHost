@@ -5,6 +5,8 @@
 #include <QPalette>
 
 class QPainter;
+class QPainterPath;
+class QPen;
 class QRectF;
 
 struct ThemeColors {
@@ -40,4 +42,5 @@ const ThemeColors &themeColors(bool dark);
 QPalette themePalette(const ThemeColors &colors);
 QString workspaceStyle(const ThemeColors &colors);
 QIcon workspaceIcon(WorkspaceIcon symbol, const QColor &color);
+void strokeCanvasCurve(QPainter &painter, const QPainterPath &path, const QPen &pen);
 void paintWorkspaceIcon(QPainter &painter, WorkspaceIcon symbol, const QRectF &rect, const QColor &color);

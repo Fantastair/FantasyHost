@@ -6,6 +6,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QTextLayout>
 
 namespace {
 void check(bool ok, const char *message)
@@ -69,6 +70,43 @@ void testSelection()
     check(changes == 2 && graph.nodes().isEmpty() && canvas.scene()->items().isEmpty(), "deletion exposed partial selections");
 }
 
+void testCanvasText()
+{
+    const QFont appFont = QApplication::font();
+    QWidget host;
+    QFont font = host.font();
+    font.setLetterSpacing(QFont::AbsoluteSpacing, 3);
+    host.setFont(font);
+    Graph graph;
+    const auto id = graph.addNode("text", {});
+    Canvas canvas(graph, &host);
+    canvas.rebuild();
+    host.setStyleSheet(workspaceStyle(themeColors(false)));
+    host.show();
+    check(canvas.scene()->font().hintingPreference() == QFont::PreferNoHinting
+          && canvas.viewport()->font().hintingPreference() == QFont::PreferNoHinting, "canvas font was not applied");
+    canvas.setViewport(new QWidget);
+    check(canvas.viewport()->font().hintingPreference() == QFont::PreferNoHinting
+          && QApplication::font() == appFont && host.font() == font, "canvas font lost or leaked");
+
+    const qreal emptyWidth = canvas.contentBounds().width();
+    const QString text = QStringLiteral("CH1 123.45 Hz");
+    QEventLoop events;
+    QObject::connect(&canvas, &Canvas::displayTextPresented, &events, &QEventLoop::quit);
+    canvas.setNodeDisplayText(id, text);
+    QTimer::singleShot(2000, &events, &QEventLoop::quit);
+    events.exec();
+    font.setHintingPreference(QFont::PreferNoHinting);
+    font.setWeight(QFont::DemiBold);
+    font.setPixelSize(19);
+    QTextLayout layout(text, font);
+    layout.beginLayout();
+    QTextLine line = layout.createLine();
+    line.setNumColumns(text.size());
+    layout.endLayout();
+    check(canvas.contentBounds().width() - emptyWidth == qCeil(line.naturalTextWidth()), "text card measurement mismatch");
+}
+
 void testPlacement()
 {
     Graph graph;
@@ -88,6 +126,35 @@ void testPlacement()
             check(!previous.intersects(rect), "added card overlaps an existing card");
         occupied.append(rect);
     }
+}
+
+void testRasterCurves()
+{
+    // A software viewport or a PNG export must still get one native stroke.
+    const auto render = [](bool canvas) {
+        QImage image(260, 120, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(1.365, 1.365);
+        QPainterPath path({6, 16});
+        path.cubicTo(98, 16, 92, 51, 182, 51);
+        for (auto style : {Qt::SolidLine, Qt::DashLine}) {
+            const QPen pen(QColor("#2855b5"), 2.1, style, Qt::RoundCap);
+            if (canvas) {
+                const QPen previous = painter.pen();
+                strokeCanvasCurve(painter, path, pen);
+                check(painter.pen() == previous, "curve changed the caller's pen");
+            } else {
+                painter.setPen(pen);
+                painter.drawPath(path);
+            }
+            painter.translate(0, 24);
+        }
+        painter.end();
+        return image;
+    };
+    check(render(true) == render(false), "software curves changed");
 }
 
 void testWiring()
@@ -164,7 +231,9 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     testDynamicWire();
     testSelection();
+    testCanvasText();
     testPlacement();
+    testRasterCurves();
     testWiring();
     testPresentations();
     return 0;

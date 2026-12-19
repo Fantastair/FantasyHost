@@ -7,7 +7,6 @@
 #include "waveform.h"
 #include "webapi.h"
 
-#include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QCursor>
@@ -47,6 +46,8 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QOpenGLWidget>
+#include <QPaintEngine>
+#include <QPixmapCache>
 #include <QPointer>
 #endif
 #include <algorithm>
@@ -131,14 +132,6 @@ struct ColorPickerState {
     std::optional<ColorControl> pressed;
 };
 
-QFont displayFont()
-{
-    QFont font = QApplication::font();
-    font.setPixelSize(19);
-    font.setWeight(QFont::DemiBold);
-    return font;
-}
-
 qreal lowestPort(qsizetype inputs, qsizetype outputs)
 {
     return portTop + portSpacing * (std::max<qsizetype>(1, std::max(inputs, outputs)) - 1);
@@ -198,7 +191,7 @@ class NodeItem final : public QGraphicsItem {
 public:
     static constexpr int Type = UserType + 1;
 
-    NodeItem(const Node &node, const ThemeColors &colors)
+    NodeItem(const Node &node, const ThemeColors &colors, QFont font)
         : id(node.id), definition(*moduleDefinition(node.type)), colors(colors)
     {
         if (definition.scope)
@@ -208,11 +201,8 @@ public:
         if (definition.id == colorPickerType)
             picker.emplace();
         if (definition.displaysText || definition.displaysPlainText) {
-            QFont font = displayFont();
-            if (definition.displaysPlainText) {
-                font.setPixelSize(15);
-                font.setWeight(QFont::Normal);
-            }
+            font.setPixelSize(definition.displaysPlainText ? 15 : 19);
+            font.setWeight(definition.displaysPlainText ? QFont::Normal : QFont::DemiBold);
             displayLayout.setFont(font);
             displayLayout.setCacheEnabled(true);
             QTextOption options;
@@ -258,6 +248,7 @@ public:
     {
         if (dimensions != size) {
             prepareGeometryChange();
+            invalidateFrame();
             hitShape.clear();
             dimensions = size;
             update();
@@ -353,6 +344,86 @@ public:
         return nearest;
     }
 
+    ~NodeItem() override { invalidateFrame(); }
+
+    void invalidateFrame()
+    {
+#ifdef FANTASYHOST_OPENGL
+        if (frameKey && frameKey->isValid())
+            QPixmapCache::remove(*frameKey);
+        frameKey.reset();
+#endif
+    }
+
+    void drawFrame(QPainter *painter) const
+    {
+        const QRectF frame = card();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(colors.shadow);
+        painter->drawRoundedRect(frame.translated(0, 3), cardRadius, cardRadius);
+        painter->setBrush(colors.card);
+        painter->setPen(QPen(failed ? colors.error : isSelected() ? colors.accent : colors.border, isSelected() ? 2 : 1));
+        painter->drawRoundedRect(frame, cardRadius, cardRadius);
+        const qreal radius = definition.displaysText || definition.displaysImage || definition.displaysPlainText ? 4.5 : 5.5;
+        painter->setPen(QPen(colors.canvas, 2));
+        for (bool output : {false, true}) {
+            const auto &list = ports(output);
+            for (qsizetype index = 0; index < list.size(); ++index) {
+                const auto &port = list.at(index);
+                painter->setBrush(portColor(port.type, colors, port.id));
+                painter->drawEllipse(portPosition(output, index), radius, radius);
+            }
+        }
+    }
+
+#ifdef FANTASYHOST_OPENGL
+    bool paintCachedFrame(QPainter *painter)
+    {
+        // Cache only outlines, shadows and ports. Text and data stay in the live pass.
+        const QTransform transform = painter->deviceTransform();
+        const qreal scale = transform.m11();
+        if (scale <= 0 || transform.type() > QTransform::TxScale || scale != transform.m22())
+            return false;
+        if (cachedScale != scale || cachedSelected != isSelected() || cachedFailed != failed) {
+            invalidateFrame();
+            cachedScale = scale;
+            cachedSelected = isSelected();
+            cachedFailed = failed;
+            // Don't upload new textures for every step of a wheel gesture.
+            return false;
+        }
+        const QRect pixels = QTransform::fromScale(scale, scale).mapRect(boundingRect()).toAlignedRect();
+        // Leave oversized panels on the vector path. Bound a 32-bit layer to 2 MiB.
+        constexpr qint64 maxFramePixels = 512 * 1024;
+        if (qint64(pixels.width()) * pixels.height() > maxFramePixels)
+            return false;
+
+        QPixmap layer;
+        if (frameKey) {
+            // When Qt evicts us, avoid competing for space again on every repaint.
+            if (!QPixmapCache::find(*frameKey, &layer))
+                return false;
+        } else {
+            layer = QPixmap(pixels.size());
+            if (layer.isNull())
+                return false;
+            layer.fill(Qt::transparent);
+            QPainter raster(&layer);
+            raster.setRenderHint(QPainter::Antialiasing);
+            raster.translate(-pixels.topLeft());
+            raster.scale(scale, scale);
+            drawFrame(&raster);
+            raster.end();
+            frameKey = QPixmapCache::insert(layer);
+        }
+        // Snap only the texture origin, never the view transform or wire endpoints.
+        const QPointF origin(transform.dx(), transform.dy());
+        const QPointF pos = (pixels.topLeft() + origin.toPoint() - origin) / scale;
+        painter->drawPixmap(QRectF(pos, QSizeF(pixels.size()) / scale), layer, layer.rect());
+        return true;
+    }
+#endif
+
     void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
     {
         painter->setRenderHint(QPainter::Antialiasing);
@@ -364,19 +435,17 @@ public:
             painter->fillRect(frame, failed ? colors.error : isSelected() ? colors.accent : colors.muted);
             return;
         }
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(colors.shadow);
-        painter->drawRoundedRect(frame.translated(0, 3), cardRadius, cardRadius);
-        painter->setBrush(colors.card);
-        painter->setPen(QPen(failed ? colors.error : isSelected() ? colors.accent : colors.border, isSelected() ? 2 : 1));
-        painter->drawRoundedRect(frame, cardRadius, cardRadius);
+#ifdef FANTASYHOST_OPENGL
+        if (painter->paintEngine()->type() != QPaintEngine::OpenGL2 || !paintCachedFrame(painter))
+#endif
+            drawFrame(painter);
 
         if (definition.displaysText) {
             painter->setPen(colors.text);
             displayLayout.draw(painter, QPointF(textPaddingX, textPaddingY));
         }
 
-        QFont font = painter->font();
+        QFont font = scene()->font();
         if (!definition.displaysText && !minimalPreview) {
             font.setPixelSize(15);
             font.setWeight(QFont::DemiBold);
@@ -396,16 +465,12 @@ public:
         font.setWeight(QFont::Normal);
         painter->setFont(font);
         for (bool output : {false, true}) {
+            if (minimalPreview || (definition.displaysText && !output))
+                continue;
             const auto &list = ports(output);
             for (qsizetype index = 0; index < list.size(); ++index) {
                 const PortDefinition &port = list.at(index);
                 const QPointF position = portPosition(output, index);
-                painter->setPen(QPen(colors.canvas, 2));
-                painter->setBrush(portColor(port.type, colors, port.id));
-                const qreal radius = definition.displaysText || minimalPreview ? 4.5 : 5.5;
-                painter->drawEllipse(position, radius, radius);
-                if (minimalPreview || (definition.displaysText && !output))
-                    continue;
                 painter->setPen(colors.muted);
                 const bool waveInput = (capture || recording || definition.displaysSpectrum) && !output
                     && port.type != DataType::FileRead;
@@ -480,6 +545,7 @@ public:
         const bool changed = nextPorts != inputPorts || nextOutputs != outputPorts;
         if (changed) {
             prepareGeometryChange();
+            invalidateFrame();
             hitShape.clear();
             inputPorts = nextPorts;
             outputPorts = nextOutputs;
@@ -1382,6 +1448,7 @@ private:
             const auto &points = shownScope.traces[channel];
             if (points.isEmpty())
                 continue;
+            trace.reserve(points.size());
             const auto position = [&](const QPointF &point) {
                 const double value = std::clamp((point.y() - shownScope.lower) / span, -64.0, 65.0);
                 return QPointF(area.left() + area.width() * point.x(), area.bottom() - area.height() * value);
@@ -1390,7 +1457,7 @@ private:
             for (qsizetype i = 1; i < points.size(); ++i)
                 trace.lineTo(position(points.at(i)));
             painter.setPen(QPen(waveformChannelColor(channel, colors), 1.45));
-            painter.drawPath(trace);
+            strokeCanvasCurve(painter, trace, painter.pen());
             painter.drawEllipse(trace.currentPosition(), 1.5, 1.5);
         }
         painter.restore();
@@ -1422,6 +1489,12 @@ private:
     std::optional<ColorPickerState> picker;
     QSizeF dimensions;
     mutable QPainterPath hitShape;
+#ifdef FANTASYHOST_OPENGL
+    std::optional<QPixmapCache::Key> frameKey;
+    qreal cachedScale = 0;
+    bool cachedSelected = false;
+    bool cachedFailed = false;
+#endif
     std::unique_ptr<ScopeCapture> capture;
     std::unique_ptr<WaveformRecording> recording;
     WaveformView recordingView;
@@ -1448,6 +1521,14 @@ private:
     bool textSizePinned = false;
     ScopeFrame shownScope;
     bool paused = false;
+};
+
+class DraftWireItem final : public QGraphicsPathItem {
+public:
+    void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
+    {
+        strokeCanvasCurve(*painter, path(), pen());
+    }
 };
 
 class EdgeItem final : public QGraphicsPathItem {
@@ -1487,10 +1568,8 @@ public:
     void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override
     {
         painter->setRenderHint(QPainter::Antialiasing);
-        painter->setPen(QPen(isSelected() ? colors.accent : portColor(dataType, colors, link.from.port),
-                             isSelected() ? 3.5 : 2.1, Qt::SolidLine, Qt::RoundCap));
-        painter->setBrush(Qt::NoBrush);
-        painter->drawPath(path());
+        const QColor color = isSelected() ? colors.accent : portColor(dataType, colors, link.from.port);
+        strokeCanvasCurve(*painter, path(), QPen(color, isSelected() ? 3.5 : 2.1, Qt::SolidLine, Qt::RoundCap));
     }
 
     QUuid id;
@@ -1507,6 +1586,12 @@ Canvas::Canvas(Graph &graph, QWidget *parent)
 {
     setObjectName("canvas");
     setAccessibleName("数据流画布");
+    // Use the same unhinted metrics for cached text and labels at fractional zoom.
+    QFont canvasFont = font();
+    canvasFont.setHintingPreference(QFont::PreferNoHinting);
+    setFont(canvasFont);
+    workspace->setFont(canvasFont);
+    setRenderHint(QPainter::TextAntialiasing);
     constexpr qreal limit = Graph::canvasLimit;
     workspace->setSceneRect(-limit, -limit, limit * 2, limit * 2);
     workspace->setItemIndexMethod(QGraphicsScene::NoIndex);
@@ -1570,6 +1655,8 @@ void Canvas::rebuild()
 void Canvas::setTheme(const ThemeColors &theme)
 {
     colors = theme;
+    for (auto *node : std::as_const(nodes))
+        node->invalidateFrame();
     if (wireStart)
         updateWire(viewport()->mapFromGlobal(QCursor::pos()));
     workspace->invalidate();
@@ -1602,6 +1689,8 @@ void Canvas::setOpenGLViewport(bool enabled, bool announceRenderer)
         setViewport(gl);
     } else {
         pendingOpenGLValidation.reset();
+        for (auto *node : std::as_const(nodes))
+            node->invalidateFrame();
         setViewport(new QWidget);
     }
     viewport()->setMouseTracking(true);
@@ -1768,7 +1857,7 @@ QRectF Canvas::contentBounds() const
 
 void Canvas::addNodeItem(const Node &node)
 {
-    auto *item = new NodeItem(node, colors);
+    auto *item = new NodeItem(node, colors, workspace->font());
     if (item->definition.recordsWaveform)
         item->recordingFollowChanged = [this, id = node.id](bool following) { Q_EMIT recordingFollowChanged(id, following); };
     if (item->definition.id == "control")
@@ -2329,6 +2418,9 @@ void Canvas::dropEvent(QDropEvent *event)
 
 bool Canvas::viewportEvent(QEvent *event)
 {
+    // A replacement viewport created under a style sheet can miss font inheritance.
+    if (event->type() == QEvent::Show)
+        viewport()->setFont(workspace->font());
 #ifdef FANTASYHOST_OPENGL
     if (event->type() == QEvent::Show && pendingOpenGLValidation) {
         if (auto *gl = qobject_cast<QOpenGLWidget *>(viewport())) {
@@ -2581,7 +2673,8 @@ void Canvas::mousePressEvent(QMouseEvent *event)
             setFocus();
             clearWaveformHover();
             wireStart = port;
-            draftWire = workspace->addPath({});
+            draftWire = new DraftWireItem;
+            workspace->addItem(draftWire);
             draftWire->setZValue(2);
             draftWire->setAcceptedMouseButtons(Qt::NoButton);
             viewport()->setCursor(Qt::CrossCursor);

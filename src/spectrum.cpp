@@ -348,6 +348,7 @@ void paintSpectrum(QPainter &painter, const QRectF &chart, const SpectrumFrame &
         const auto &bins = spectrum.bins;
         QPainterPath trace(position(bins.first()));
         const int columns = std::max(1, qRound(plot.width()));
+        trace.reserve(std::min<qsizetype>(bins.size(), 2 * (columns + 1)));
         const auto column = [&](qsizetype index) { return qFloor(bins.at(index).x() / frequencyLimit * columns); };
         for (qsizetype begin = 0; begin < bins.size();) {
             qsizetype minimum = begin;
@@ -369,7 +370,7 @@ void paintSpectrum(QPainter &painter, const QRectF &chart, const SpectrumFrame &
         const QColor color = waveformChannelColor(spectrum.channel, colors);
         painter.setBrush(Qt::NoBrush);
         painter.setPen(QPen(color, 1.35));
-        painter.drawPath(trace);
+        strokeCanvasCurve(painter, trace, painter.pen());
         painter.setBrush(color);
         painter.drawEllipse(position(spectrum.peak), 2.4, 2.4);
     }

@@ -1,9 +1,46 @@
 #include "theme.h"
 
 #include <QPainter>
+#include <QPaintEngine>
 #include <QPixmap>
 #include <initializer_list>
 #include <utility>
+
+void strokeCanvasCurve(QPainter &painter, const QPainterPath &path, const QPen &pen)
+{
+#ifdef FANTASYHOST_OPENGL
+    if (painter.paintEngine()->type() == QPaintEngine::OpenGL2 && pen.color().alpha() == 255 && !pen.isCosmetic()) {
+        // Interleave coverage samples on either side of the edge of a 4x MSAA
+        // stroke. Equal width offsets preserve the apparent thickness of the line.
+        const qreal scale = painter.deviceTransform().m11();
+        const qreal width = pen.widthF();
+        if (scale * width >= 1) {
+            const qreal delta = 0.25 / scale;
+            const auto stroke = [&](qreal size, const QColor &color) {
+                QPen layer = pen;
+                layer.setWidthF(size);
+                layer.setColor(color);
+                if (pen.style() != Qt::SolidLine) {
+                    // Qt measures dashes in pen widths. Keep both layers in phase.
+                    const qreal ratio = width / size;
+                    auto pattern = pen.dashPattern();
+                    for (auto &length : pattern)
+                        length *= ratio;
+                    layer.setDashPattern(pattern);
+                    layer.setDashOffset(pen.dashOffset() * ratio);
+                }
+                painter.strokePath(path, layer);
+            };
+            QColor rim = pen.color();
+            rim.setAlphaF(0.5);
+            stroke(width + delta, rim);
+            stroke(width - delta, pen.color());
+            return;
+        }
+    }
+#endif
+    painter.strokePath(path, pen);
+}
 
 const ThemeColors &themeColors(bool dark)
 {

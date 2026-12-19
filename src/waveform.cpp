@@ -745,13 +745,14 @@ void paintTrace(QPainter &painter, const QRectF &plot, const WaveformView &view,
     if (points.isEmpty())
         return;
     QPainterPath trace(samplePosition(plot, view, points.first()));
+    trace.reserve(points.size());
     for (qsizetype i = 1; i < points.size(); ++i)
         trace.lineTo(samplePosition(plot, view, points.at(i)));
     painter.setPen(QPen(color, 1.35));
     if (points.size() == 1)
         painter.drawEllipse(trace.currentPosition(), 1.7, 1.7);
     else
-        painter.drawPath(trace);
+        strokeCanvasCurve(painter, trace, painter.pen());
 }
 
 void paintCrosshair(QPainter &painter, const QRectF &chart, const WaveformFrame &frame, int lanes,
