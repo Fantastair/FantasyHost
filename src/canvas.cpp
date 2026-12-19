@@ -72,9 +72,8 @@ constexpr qreal maxTextWidth = 480;
 constexpr qreal textPreviewMaxHeight = 226;
 constexpr qreal textPreviewPaddingY = 12;
 constexpr double initialRecordingSpan = 1.0;
-constexpr qreal controlTop = 51;
-constexpr qreal controlButtonSize = 34;
-constexpr qreal controlButtonGap = 8;
+constexpr qreal controlHeight = 40;
+constexpr QRectF switchTrack{10, 9, 40, 22};
 constexpr QRectF colorPlane{15, 96, 210, 104};
 constexpr QRectF hueStrip{15, 212, 210, 14};
 constexpr QRectF colorSwatch{15, 237, 26, 17};
@@ -140,7 +139,7 @@ qreal lowestPort(qsizetype inputs, qsizetype outputs)
 QSizeF cardSize(const ModuleDefinition &definition, const QJsonObject &parameters, QSizeF customSize = {})
 {
     if (definition.id == "control")
-        return {210, controlTop + controlButtonSize + 13};
+        return {hasPauseControl(parameters) ? 128. : 84., controlHeight};
     if (definition.id == colorPickerType)
         return {240, 374};
     if (definition.id == fileModuleType)
@@ -312,10 +311,8 @@ public:
         qreal y = (definition.displaysText ? textPortTop : portTop) + portSpacing * index;
         if (definition.displaysPlainText)
             y = textPortTop;
-        if (definition.displaysImage)
+        if (definition.displaysImage || (output && isConsole()))
             y = dimensions.height() / 2;
-        if (output && isConsole())
-            y = 20;
         if (output && recording) {
             const auto &id = outputPorts.at(index).id;
             if (id == waveformViewportPort)
@@ -429,7 +426,7 @@ public:
         painter->setRenderHint(QPainter::Antialiasing);
         const QRectF frame = card();
         const qreal cardWidth = dimensions.width();
-        const bool minimalPreview = definition.displaysImage || definition.displaysPlainText;
+        const bool minimalPreview = isConsole() || definition.displaysImage || definition.displaysPlainText;
         const qreal zoom = QStyleOptionGraphicsItem::levelOfDetailFromTransform(painter->worldTransform());
         if (zoom < detailZoom) {
             painter->fillRect(frame, failed ? colors.error : isSelected() ? colors.accent : colors.muted);
@@ -523,6 +520,7 @@ public:
 
     bool applySettings(const Node &node)
     {
+        const auto previousSize = dimensions;
         const auto nextPorts = modulePorts(definition, node.parameters, false);
         const auto nextOutputs = modulePorts(definition, node.parameters, true);
         const auto nextSize = cardSize(definition, node.parameters, node.customSize);
@@ -570,7 +568,7 @@ public:
             resizeCard(fittedResize(nextSize));
         }
         update();
-        return changed;
+        return changed || dimensions != previousSize;
     }
 
     void push(int channel, const QList<double> &values, QString &error)
@@ -1144,9 +1142,9 @@ private:
 
     QRectF controlButton(ControlAction action) const
     {
-        constexpr qreal margin = 14;
-        const qreal left = margin + (action == ControlAction::PauseResume ? controlButtonSize + controlButtonGap : 0);
-        return {left, controlTop, controlButtonSize, controlButtonSize};
+        if (!consoleHasPause)
+            return switchTrack.adjusted(-4, -5, 0, 5);
+        return {action == ControlAction::RunStop ? 8. : 42., 6, 28, 28};
     }
 
     std::optional<ControlAction> controlAt(QPointF position) const
@@ -1173,10 +1171,30 @@ private:
 
     void paintControlConsole(QPainter &painter) const
     {
+        if (!consoleHasPause) {
+            const bool on = consoleState != ControlState::Stopped;
+            const bool hovered = hoveredControl == ControlAction::RunStop;
+            const QColor track = on ? (hovered ? colors.accentHover : colors.accent)
+                                    : (hovered ? colors.muted : colors.disabled);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(track);
+            painter.drawRoundedRect(switchTrack, 11, 11);
+            const QPointF center(on ? 39 : 21, switchTrack.center().y());
+            painter.setBrush(on ? colors.onAccent : colors.card);
+            const qreal radius = hovered && pressedControl ? 7 : 8;
+            painter.drawEllipse(center, radius, radius);
+            if (keyboardControl && hasFocus()) {
+                painter.setPen(QPen(colors.text, 1));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawRoundedRect(switchTrack.adjusted(-2, -2, 2, 2), 13, 13);
+            }
+            painter.setPen(on ? colors.accent : colors.muted);
+            const auto label = consoleState == ControlState::Paused ? "暂停" : on ? "开" : "关";
+            painter.drawText(QRectF(51, 0, 26, controlHeight), Qt::AlignCenter, label);
+            return;
+        }
         for (ControlAction action : {ControlAction::RunStop, ControlAction::PauseResume}) {
             const bool primary = action == ControlAction::RunStop;
-            if (!primary && !consoleHasPause)
-                break;
             const auto command = controlCommandFor(action, consoleState);
             const QRectF button = controlButton(action);
             const bool hovered = command && hoveredControl == action;
@@ -1188,13 +1206,12 @@ private:
             const WorkspaceIcon icon = command == ControlCommand::Stop ? WorkspaceIcon::Stop
                 : (!command || command == ControlCommand::Pause ? WorkspaceIcon::Pause : WorkspaceIcon::Play);
             const QColor foreground = !command ? colors.disabled : primary ? colors.onAccent : colors.text;
-            paintWorkspaceIcon(painter, icon, QRectF(button.center() - QPointF(10, 10), QSizeF(20, 20)), foreground);
+            paintWorkspaceIcon(painter, icon, button.adjusted(5, 5, -5, -5), foreground);
         }
-        const QRectF last = controlButton(consoleHasPause ? ControlAction::PauseResume : ControlAction::RunStop);
-        const qreal left = last.right() + 13;
+        const qreal left = controlButton(ControlAction::PauseResume).right() + 7;
         painter.setPen(colors.muted);
-        painter.drawText(QRectF(left, last.top(), dimensions.width() - left - 14, last.height()),
-                         Qt::AlignLeft | Qt::AlignVCenter, controlStateLabel(consoleState));
+        painter.drawText(QRectF(left, 0, dimensions.width() - left - 10, controlHeight),
+                         Qt::AlignCenter, controlStateLabel(consoleState));
     }
 
     bool resizable() const { return definition.resizable(); }
