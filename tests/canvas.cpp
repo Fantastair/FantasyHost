@@ -157,6 +157,73 @@ void testRasterCurves()
     check(render(true) == render(false), "software curves changed");
 }
 
+auto canvasMouse(Canvas &canvas)
+{
+    return [&canvas](QEvent::Type type, QPointF point) {
+        const auto local = canvas.mapFromScene(point);
+        QMouseEvent event(type, local, canvas.viewport()->mapToGlobal(local),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas.viewport(), &event);
+    };
+}
+
+void testControlConsole()
+{
+    Graph graph;
+    const auto id = graph.addNode("control", {});
+    const auto camera = graph.addNode("openmv", {300, 0});
+    QString error;
+    check(!graph.connect({id, "control"}, {camera, "control"}, nullptr, error).isNull(), "missing control wire");
+    Canvas canvas(graph);
+    canvas.resize(900, 680);
+    canvas.rebuild();
+    canvas.show();
+    QApplication::processEvents();
+    canvas.centerOn(0, 0);
+    QGraphicsPathItem *wire = nullptr;
+    for (auto *item : canvas.scene()->items()) {
+        if (auto *path = dynamic_cast<QGraphicsPathItem *>(item))
+            wire = path;
+    }
+    check(wire && wire->path().pointAtPercent(0) == QPointF(84, 20), "wrong switch port position");
+    const auto mouse = canvasMouse(canvas);
+    const auto click = [&](int x) {
+        mouse(QEvent::MouseButtonPress, QPointF(x, 20));
+        mouse(QEvent::MouseButtonRelease, QPointF(x, 20));
+    };
+    QList<ControlAction> actions;
+    QObject::connect(&canvas, &Canvas::controlActivated, [&](const QUuid &, ControlAction action) {
+        actions.append(action);
+    });
+    click(30);
+    check(actions == QList{ControlAction::RunStop}, "switch did not emit exactly one action");
+    check(graph.setParameter(id, "controlMode", "extended"), "cannot enable pause");
+    canvas.updateNodeSettings(*graph.node(id), {});
+    check(wire->path().pointAtPercent(0) == QPointF(128, 20), "wire did not follow extended controls");
+    click(56);
+    check(actions.size() == 1, "pause was enabled before start");
+    canvas.setControlState(id, ControlState::Running);
+    click(56);
+    check(actions == QList{ControlAction::RunStop, ControlAction::PauseResume}, "pause button did not work");
+    canvas.setControlState(id, ControlState::Paused);
+    check(graph.setParameter(id, "controlMode", "basic"), "cannot restore switch");
+    canvas.updateNodeSettings(*graph.node(id), {});
+    check(wire->path().pointAtPercent(0) == QPointF(84, 20), "wire did not return to switch");
+    // The paused label reaches the left edge of the drag area.
+    click(53);
+    check(actions.size() == 2, "clicking the paused label sent a command");
+    mouse(QEvent::MouseButtonPress, {53, 20});
+    mouse(QEvent::MouseMove, {83, 60});
+    mouse(QEvent::MouseButtonRelease, {83, 60});
+    const QPointF position = graph.node(id)->position;
+    check(!position.isNull() && actions.size() == 2, "dragging the label must only move the switch");
+    check(wire->path().pointAtPercent(0) == position + QPointF(84, 20), "wire lost after dragging switch");
+    mouse(QEvent::MouseButtonPress, position + QPointF(30, 20));
+    mouse(QEvent::MouseButtonRelease, position + QPointF(30, 20));
+    check(actions.size() == 3 && actions.last() == ControlAction::RunStop, "cannot stop after moving switch");
+}
+
 void testWiring()
 {
     Graph graph;
@@ -168,13 +235,7 @@ void testWiring()
     canvas.show();
     QApplication::processEvents();
     canvas.centerOn(0, 0);
-    const auto mouse = [&](QEvent::Type type, QPointF point) {
-        const auto local = canvas.mapFromScene(point);
-        QMouseEvent event(type, local, canvas.viewport()->mapToGlobal(local),
-                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
-                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
-        QApplication::sendEvent(canvas.viewport(), &event);
-    };
+    const auto mouse = canvasMouse(canvas);
     const QPointF source = graph.node(a)->position + QPointF(234, 58);
     const QPointF drop = graph.node(b)->position + QPointF(-12, 58);
     mouse(QEvent::MouseButtonPress, source);
@@ -234,6 +295,7 @@ int main(int argc, char **argv)
     testCanvasText();
     testPlacement();
     testRasterCurves();
+    testControlConsole();
     testWiring();
     testPresentations();
     return 0;
