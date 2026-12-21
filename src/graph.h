@@ -13,11 +13,12 @@ struct Node {
     QPointF position;
     QJsonObject parameters;
     QSizeF customSize;
+    bool positionLocked = false;
 
     bool operator==(const Node &other) const
     {
         return id == other.id && type == other.type && position == other.position
-            && customSize == other.customSize && parameters == other.parameters;
+            && customSize == other.customSize && positionLocked == other.positionLocked && parameters == other.parameters;
     }
 };
 
@@ -52,6 +53,7 @@ public:
 
     QUuid addNode(const QString &type, QPointF position);
     void moveNode(const QUuid &id, QPointF position);
+    bool setPositionLocked(const QUuid &id, bool locked);
     bool resizeNode(const QUuid &id, QSizeF size);
     bool setParameter(const QUuid &id, const QString &name, const QJsonValue &value, QList<QUuid> *removed = nullptr);
     void removeNode(const QUuid &id);

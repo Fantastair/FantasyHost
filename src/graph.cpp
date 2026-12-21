@@ -129,8 +129,17 @@ QUuid Graph::addNode(const QString &type, QPointF position)
 void Graph::moveNode(const QUuid &id, QPointF position)
 {
     const auto found = nodes_.find(id);
-    if (found != nodes_.end() && validPosition(position))
+    if (found != nodes_.end() && !found->positionLocked && validPosition(position))
         found->position = position;
+}
+
+bool Graph::setPositionLocked(const QUuid &id, bool locked)
+{
+    const auto found = nodes_.find(id);
+    if (found == nodes_.end() || found->positionLocked == locked)
+        return false;
+    found->positionLocked = locked;
+    return true;
 }
 
 bool Graph::resizeNode(const QUuid &id, QSizeF size)
@@ -375,6 +384,8 @@ QByteArray Graph::toJson(const QList<QUuid> *selection) const
                           {"x", node.position.x()}, {"y", node.position.y()}, {"parameters", node.parameters}};
         if (node.customSize.isValid())
             entry.insert("size", QJsonObject{{"width", node.customSize.width()}, {"height", node.customSize.height()}});
+        if (node.positionLocked)
+            entry.insert("positionLocked", true);
         nodes.append(entry);
     };
     QSet<QUuid> seen;
@@ -505,6 +516,11 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
             parameters.insert(it.key(), it.value());
         }
         normalizeParameters(*definition, parameters);
+        const QJsonValue positionLocked = object.value("positionLocked");
+        if (!positionLocked.isUndefined() && !positionLocked.isBool()) {
+            error = QString("模块 %1 的位置固定状态无效。").arg(definition->name);
+            return false;
+        }
         QSizeF size;
         const QJsonValue layoutSize = object.value("size");
         if (!layoutSize.isUndefined()) {
@@ -517,7 +533,8 @@ bool Graph::fromJson(const QByteArray &data, Graph &graph, QString &error)
         }
         if (legacyPreview)
             legacyCameraPreviews.insert(id, size);
-        candidate.nodes_.insert(id, Node{id, type, {x.toDouble(), y.toDouble()}, parameters, camera ? QSizeF{} : size});
+        candidate.nodes_.insert(id, Node{id, type, {x.toDouble(), y.toDouble()}, parameters,
+                                         camera ? QSizeF{} : size, positionLocked.toBool()});
     }
 
     QHash<QUuid, QString> legacyFileInputs;

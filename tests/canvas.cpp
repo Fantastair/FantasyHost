@@ -157,15 +157,85 @@ void testRasterCurves()
     check(render(true) == render(false), "software curves changed");
 }
 
+void sendMouse(Canvas &canvas, QEvent::Type type, QPoint local, Qt::MouseButton button, Qt::MouseButtons buttons)
+{
+    QMouseEvent event(type, local, canvas.viewport()->mapToGlobal(local), button, buttons, Qt::NoModifier);
+    QApplication::sendEvent(canvas.viewport(), &event);
+}
+
 auto canvasMouse(Canvas &canvas)
 {
     return [&canvas](QEvent::Type type, QPointF point) {
-        const auto local = canvas.mapFromScene(point);
-        QMouseEvent event(type, local, canvas.viewport()->mapToGlobal(local),
-                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
-                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
-        QApplication::sendEvent(canvas.viewport(), &event);
+        sendMouse(canvas, type, canvas.mapFromScene(point), type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                  type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton);
     };
+}
+
+void testIndependentDrags()
+{
+    Graph graph;
+    const auto id = graph.addNode("serial", {});
+    Canvas canvas(graph);
+    canvas.resize(900, 680);
+    canvas.rebuild();
+    canvas.show();
+    QApplication::processEvents();
+    canvas.centerOn(0, 0);
+    int edits = 0;
+    QObject::connect(&canvas, &Canvas::graphChanged, [&] { ++edits; });
+    for (auto first : {Qt::LeftButton, Qt::MiddleButton}) {
+        const auto second = first == Qt::LeftButton ? Qt::MiddleButton : Qt::LeftButton;
+        for (bool releaseFirst : {true, false}) {
+            canvas.selectNode({});
+            const auto before = graph.node(id)->position;
+            const auto origin = canvas.mapFromScene(QPointF());
+            const auto start = canvas.mapFromScene(before + QPointF(60, 20));
+            const QPoint delta(16, 9);
+            edits = 0;
+            sendMouse(canvas, QEvent::MouseButtonPress, start, first, first);
+            sendMouse(canvas, QEvent::MouseMove, start + delta, Qt::NoButton, first);
+            sendMouse(canvas, QEvent::MouseButtonPress, start + delta, second, first | second);
+            sendMouse(canvas, QEvent::MouseMove, start + 2 * delta, Qt::NoButton, first | second);
+            if (first == Qt::LeftButton)
+                check(canvas.mapFromScene(QPointF()) == origin, "middle button stole an active node drag");
+            const auto held = releaseFirst ? second : first;
+            sendMouse(canvas, QEvent::MouseButtonRelease, start + 2 * delta, releaseFirst ? first : second, held);
+            if (releaseFirst)
+                check(!canvas.scene()->mouseGrabberItem(), "released drag left a scene grabber behind");
+            sendMouse(canvas, QEvent::MouseMove, start + 3 * delta, Qt::NoButton, held);
+            sendMouse(canvas, QEvent::MouseButtonRelease, start + 3 * delta, held, Qt::NoButton);
+            check(!canvas.scene()->mouseGrabberItem(), "next drag would still be captured");
+            const auto offset = (releaseFirst ? 2 : 3) * delta;
+            if (first == Qt::LeftButton) {
+                check(canvas.mapFromScene(QPointF()) == origin, "ignored middle press started a delayed pan");
+                check(graph.node(id)->position == before + offset && edits == 1, "node drag was interrupted or split");
+            } else {
+                check(canvas.mapFromScene(QPointF()) == origin + offset, "left button interrupted panning");
+                check(graph.node(id)->position == before && edits == 0 && canvas.selectedNode().isNull(),
+                      "panning selected or edited a node");
+            }
+        }
+    }
+
+    // A quick second press is delivered as a double-click, even for panning.
+    const QPointF before = graph.node(id)->position;
+    const QPoint origin = canvas.mapFromScene(QPointF());
+    const QPoint delta(-20, 10);
+    edits = 0;
+    for (auto button : {Qt::MiddleButton, Qt::LeftButton}) {
+        if (button == Qt::LeftButton) {
+            QKeyEvent space(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
+            QApplication::sendEvent(&canvas, &space);
+        }
+        const auto start = canvas.mapFromScene(before + QPointF(60, 20));
+        sendMouse(canvas, QEvent::MouseButtonDblClick, start, button, button);
+        sendMouse(canvas, QEvent::MouseMove, start + delta, Qt::NoButton, button);
+        sendMouse(canvas, QEvent::MouseButtonRelease, start + delta, button, Qt::NoButton);
+    }
+    QKeyEvent release(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier);
+    QApplication::sendEvent(&canvas, &release);
+    check(canvas.mapFromScene(QPointF()) == origin + 2 * delta && graph.node(id)->position == before && edits == 0,
+          "repeated pan was passed to a node");
 }
 
 void testControlConsole()
@@ -295,6 +365,7 @@ int main(int argc, char **argv)
     testCanvasText();
     testPlacement();
     testRasterCurves();
+    testIndependentDrags();
     testControlConsole();
     testWiring();
     testPresentations();

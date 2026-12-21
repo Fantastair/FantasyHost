@@ -4,6 +4,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
@@ -11,6 +12,7 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -71,6 +73,31 @@ class WindowTests : public QObject {
         QTest::mouseMove(view, canvas->mapFromScene((from + to) / 2));
         QTest::mouseMove(view, canvas->mapFromScene(to));
         QTest::mouseRelease(view, Qt::LeftButton, {}, canvas->mapFromScene(to));
+    }
+
+    bool chooseCanvasAction(QPointF point, const QString &label)
+    {
+        bool clicked = false;
+        QTimer respond;
+        respond.setSingleShot(true);
+        connect(&respond, &QTimer::timeout, [&] {
+            auto *menu = canvas->findChild<QMenu *>();
+            if (!menu)
+                return;
+            for (auto *action : menu->actions()) {
+                if (action->text() == label) {
+                    QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(action).center());
+                    clicked = true;
+                    break;
+                }
+            }
+            menu->close();
+        });
+        respond.start(0);
+        const auto pos = canvas->mapFromScene(point);
+        QContextMenuEvent event(QContextMenuEvent::Mouse, pos, canvas->viewport()->mapToGlobal(pos));
+        QApplication::sendEvent(canvas->viewport(), &event);
+        return clicked;
     }
 
 private Q_SLOTS:
@@ -190,6 +217,41 @@ private Q_SLOTS:
         QCOMPARE(card->pos(), moved);
         QCOMPARE(card->boundingRect().size(), resized);
         QVERIFY(canvas->scopePaused(id));
+    }
+
+    void lockPositions()
+    {
+        window->resize(1260, 740);
+        add("serial");
+        auto *first = canvas->scene()->selectedItems().first();
+        add("serial");
+        auto *second = canvas->scene()->selectedItems().first();
+        const auto a = first->pos();
+        const auto b = second->pos();
+        const QPointF header(55, 20);
+        const QPointF delta(25, 30);
+        QVERIFY(chooseCanvasAction(a + header, "固定位置"));
+        drag(a + header, a + header + delta);
+        QCOMPARE(first->pos(), a);
+        QVERIFY(first->isSelected());
+        auto *undo = field<QAction>("undo");
+        undo->trigger();
+        QVERIFY(first->flags().testFlag(QGraphicsItem::ItemIsMovable));
+        field<QAction>("redo")->trigger();
+        second->setSelected(true);
+        drag(b + header, b + header + delta);
+        QCOMPARE(first->pos(), a);
+        QVERIFY(second->pos() != b);
+        undo->trigger();
+        QCOMPARE(second->pos(), b);
+        QVERIFY(chooseCanvasAction(b + header, "固定位置"));
+        QVERIFY(!second->flags().testFlag(QGraphicsItem::ItemIsMovable));
+        QVERIFY(chooseCanvasAction(b + header, "解除固定"));
+        QVERIFY(first->flags().testFlag(QGraphicsItem::ItemIsMovable));
+        QVERIFY(second->flags().testFlag(QGraphicsItem::ItemIsMovable));
+        undo->trigger();
+        QVERIFY(!first->flags().testFlag(QGraphicsItem::ItemIsMovable));
+        QVERIFY(!second->flags().testFlag(QGraphicsItem::ItemIsMovable));
     }
 
     void undoConnectedSelection()

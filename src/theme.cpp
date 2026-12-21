@@ -295,6 +295,13 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
         p.drawLine(QPointF(5, 5), QPointF(13, 13));
         p.drawLine(QPointF(13, 5), QPointF(5, 13));
         break;
+    case WorkspaceIcon::Lock:
+        p.drawRoundedRect(QRectF(3.5, 7.5, 11, 8), 1.5, 1.5);
+        p.drawArc(QRectF(5.5, 2, 7, 7), 0, 180 * 16);
+        p.drawLine(QPointF(5.5, 5.5), QPointF(5.5, 7.5));
+        p.drawLine(QPointF(12.5, 5.5), QPointF(12.5, 7.5));
+        p.drawLine(QPointF(9, 11), QPointF(9, 12.5));
+        break;
     case WorkspaceIcon::Serial:
         p.drawRoundedRect(QRectF(3, 5, 12, 8), 2, 2);
         for (int x : {6, 9, 12})

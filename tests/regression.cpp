@@ -221,6 +221,32 @@ void testGraphValidation()
           && selection.connections().size() == 2, "self-insertion failed");
 }
 
+void testPositionLock()
+{
+    Graph graph;
+    const auto id = graph.addNode("serial", {30, 40});
+    const Graph unlocked = graph;
+    check(graph.setPositionLocked(id, true) && !graph.setPositionLocked(id, true) && !(graph == unlocked),
+          "position lock was not recorded as a single change");
+    graph.moveNode(id, {90, 80});
+    check(graph.node(id)->position == QPointF(30, 40), "locked node moved");
+    QString error;
+    Graph pasted;
+    check(pasted.paste(graph.selectionJson({id}), {50, 60}, nullptr, error)
+          && pasted.nodes().size() == 1 && pasted.nodes().first().positionLocked
+          && pasted.nodes().first().position == QPointF(50, 60), "paste lost lock or ignored target position");
+    check(graph.setPositionLocked(id, false), "unlock failed");
+    graph.moveNode(id, {90, 80});
+    check(graph.node(id)->position == QPointF(90, 80), "unlocked node cannot move");
+
+    auto project = QJsonDocument::fromJson(graph.selectionJson({id})).object();
+    auto entry = project.value("nodes").toArray().first().toObject();
+    entry.insert("positionLocked", "false");
+    project.insert("nodes", QJsonArray{entry});
+    check(!Graph::fromJson(QJsonDocument(project).toJson(), graph, error) && graph.node(id),
+          "non-boolean position lock accepted");
+}
+
 void testWaveformRouting()
 {
     Graph graph;
@@ -259,12 +285,14 @@ void testProjectAndCanvas()
     Graph graph;
     const auto serial = graph.addNode("serial", {0, 0});
     const auto scope = graph.addNode("scope", {400, 0});
+    graph.setPositionLocked(serial, true);
     QString error;
     check(!graph.connect({serial, "out"}, {scope, "ch1"}, nullptr, error).isNull(), "connect failed");
     const auto path = dir.filePath("中文 工程.fhgraph");
     Graph loaded;
     check(dir.isValid() && graph.save(path, error) && Graph::load(path, loaded, error), "project round trip failed");
     check(loaded.nodes().size() == 2 && loaded.connections().size() == 1, "project contents changed");
+    check(loaded == graph, "project did not preserve node settings and position locks");
     Canvas canvas(loaded);
     canvas.rebuild();
     canvas.selectNode(serial);
@@ -294,6 +322,7 @@ int main(int argc, char **argv)
     testScopeInput();
     testDynamicPorts();
     testGraphValidation();
+    testPositionLock();
     testWaveformRouting();
     testProjectAndCanvas();
 }

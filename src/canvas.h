@@ -29,6 +29,7 @@ public:
     void pasteClipboard(QPointF position);
     QRectF contentBounds() const;
     void fitGraph();
+    void setSelectionPositionLocked(bool locked);
     void removeSelection();
     QUuid selectedNode() const;
     int selectedConnectionCount() const;
@@ -177,5 +178,6 @@ private:
     QSizeF resizeInitialSize;
     QPoint panPosition;
     Qt::MouseButton panButton = Qt::NoButton;
+    Qt::MouseButton ignoredDragButton = Qt::NoButton;
     bool spaceHeld = false;
 };

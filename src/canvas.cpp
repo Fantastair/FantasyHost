@@ -214,19 +214,34 @@ public:
                 layoutDisplayText();
         }
         applySettings(node);
-        setFlags(ItemIsMovable | ItemIsSelectable | ItemSendsGeometryChanges);
+        setFlags(ItemIsSelectable | ItemSendsGeometryChanges);
         if (isConsole() || picker) {
             setAcceptHoverEvents(true);
             setFlag(ItemIsFocusable);
         }
         if (definition.id != fileModuleType)
             setToolTip(definition.description);
-        setPos(node.position);
+        applyPlacement(node);
     }
 
     int type() const override { return Type; }
     QRectF card() const { return {{0, 0}, dimensions}; }
     QRectF boundingRect() const override { return card().adjusted(-12, -5, 12, 7); }
+
+    bool positionLocked() const { return !flags().testFlag(ItemIsMovable); }
+    QRectF lockBadge() const { return {dimensions.width() - 9, -5, 18, 18}; }
+
+    void applyPlacement(const Node &node)
+    {
+        // Only the model can place a locked card, e.g. when loading or pasting it.
+        if (pos() != node.position) {
+            setFlag(ItemIsMovable, true);
+            setPos(node.position);
+        }
+        setFlag(ItemIsMovable, !node.positionLocked);
+        hitShape.clear();
+        update();
+    }
 
     bool onResizeGrip(QPointF position) const
     {
@@ -273,6 +288,8 @@ public:
     {
         if (hitShape.isEmpty()) {
             hitShape.addRoundedRect(card(), cardRadius, cardRadius);
+            if (positionLocked())
+                hitShape.addEllipse(lockBadge());
             for (bool output : {false, true}) {
                 for (qsizetype index = 0; index < ports(output).size(); ++index)
                     hitShape.addEllipse(portPosition(output, index), 9, 9);
@@ -516,6 +533,15 @@ public:
             painter->drawLine(corner - QPointF(7, 15), corner - QPointF(15, 7));
             painter->drawLine(corner - QPointF(7, 10), corner - QPointF(10, 7));
         }
+        if (positionLocked()) {
+            const auto badge = lockBadge();
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(isSelected() ? colors.accent : colors.muted);
+            painter->drawEllipse(badge);
+            painter->setBrush(Qt::NoBrush);
+            paintWorkspaceIcon(*painter, WorkspaceIcon::Lock, badge.adjusted(2, 2, -2, -2),
+                               isSelected() ? colors.onAccent : colors.card);
+        }
     }
 
     bool applySettings(const Node &node)
@@ -634,6 +660,8 @@ public:
 
     QString controlToolTip(QPointF position) const
     {
+        if (positionLocked() && lockBadge().contains(position))
+            return "位置已固定，右键可解除固定";
         if (pickerControlsVisible() && screenColorButton.contains(position))
             return "屏幕取色";
         if (const auto action = controlAt(position)) {
@@ -960,6 +988,8 @@ protected:
     QVariant itemChange(GraphicsItemChange change, const QVariant &value) override
     {
         if (change == ItemPositionChange) {
+            if (positionLocked())
+                return pos();
             const QPointF point = value.toPointF();
             constexpr double limit = Graph::nodePositionLimit;
             return QPointF(std::clamp(point.x(), -limit, limit), std::clamp(point.y(), -limit, limit));
@@ -1699,8 +1729,8 @@ void Canvas::restoreGraph(const Graph &previous)
             continue;
         }
         NodeItem *item = nodes.value(node.id);
-        if (node.position != old->position)
-            item->setPos(node.position);
+        if (node.position != old->position || node.positionLocked != old->positionLocked)
+            item->applyPlacement(node);
         if (node.parameters != old->parameters || node.customSize != old->customSize) {
             if (item->applySettings(node))
                 updateEdges(node.id);
@@ -1985,6 +2015,20 @@ void Canvas::updateEdges(const QUuid &node)
     const auto range = incidentEdges.equal_range(node);
     for (auto edge = range.first; edge != range.second; ++edge)
         edges.value(edge.value())->updatePath();
+}
+
+void Canvas::setSelectionPositionLocked(bool locked)
+{
+    bool changed = false;
+    for (QGraphicsItem *item : workspace->selectedItems()) {
+        auto *node = qgraphicsitem_cast<NodeItem *>(item);
+        if (node && graph.setPositionLocked(node->id, locked)) {
+            node->applyPlacement(*graph.node(node->id));
+            changed = true;
+        }
+    }
+    if (changed)
+        Q_EMIT graphChanged();
 }
 
 void Canvas::removeSelection()
@@ -2491,6 +2535,33 @@ void Canvas::dropEvent(QDropEvent *event)
 
 bool Canvas::viewportEvent(QEvent *event)
 {
+    const auto type = event->type();
+    const bool press = type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick;
+    if (press || type == QEvent::MouseMove || type == QEvent::MouseButtonRelease) {
+        auto *mouse = static_cast<QMouseEvent *>(event);
+        const auto button = mouse->button();
+        // Keep the first drag in control, including when the other button outlasts it.
+        constexpr auto dragButtons = Qt::LeftButton | Qt::MiddleButton;
+        if (press && ignoredDragButton == Qt::NoButton && dragButtons.testFlag(button)
+            && mouse->buttons().testFlags(dragButtons))
+            ignoredDragButton = button;
+        if (ignoredDragButton != Qt::NoButton) {
+            if (button == ignoredDragButton) {
+                if (type == QEvent::MouseButtonRelease)
+                    ignoredDragButton = Qt::NoButton;
+                event->accept();
+                return true;
+            }
+            // Qt keeps the scene mouse grab until the last visible button is released.
+            QMouseEvent filtered(type, mouse->position(), mouse->scenePosition(), mouse->globalPosition(),
+                                 button, mouse->buttons() & ~ignoredDragButton, mouse->modifiers(),
+                                 mouse->source(), mouse->pointingDevice());
+            filtered.setTimestamp(mouse->timestamp());
+            const bool handled = QGraphicsView::viewportEvent(&filtered);
+            event->setAccepted(filtered.isAccepted());
+            return handled;
+        }
+    }
     // A replacement viewport created under a style sheet can miss font inheritance.
     if (event->type() == QEvent::Show)
         viewport()->setFont(workspace->font());
@@ -2775,8 +2846,12 @@ void Canvas::mousePressEvent(QMouseEvent *event)
 
 void Canvas::mouseDoubleClickEvent(QMouseEvent *event)
 {
+    if (event->button() == Qt::MiddleButton || (event->button() == Qt::LeftButton && spaceHeld)) {
+        mousePressEvent(event);
+        return;
+    }
     const QPoint point = event->position().toPoint();
-    if (event->button() == Qt::LeftButton && panButton == Qt::NoButton && !spaceHeld && !wireStart && !portAt(point)) {
+    if (event->button() == Qt::LeftButton && panButton == Qt::NoButton && !wireStart && !portAt(point)) {
         auto *node = qgraphicsitem_cast<NodeItem *>(itemAt(point));
         if (node && (node->definition.displaysText || node->definition.displaysPlainText || node->definition.id == fileModuleType)) {
             if (node->definition.displaysText || node->definition.displaysPlainText)
@@ -2913,10 +2988,25 @@ void Canvas::contextMenuEvent(QContextMenuEvent *event)
                 menu.addAction("解除绑定", this, [this, id = node->id] { Q_EMIT fileBindingRequested(id, {}); });
             menu.addSeparator();
         }
-        const auto selected = workspace->selectedItems();
+        bool canLock = false;
+        bool canUnlock = false;
+        for (auto *selected : workspace->selectedItems()) {
+            if (const auto *node = qgraphicsitem_cast<NodeItem *>(selected)) {
+                if (node->positionLocked())
+                    canUnlock = true;
+                else
+                    canLock = true;
+            }
+        }
+        if (canLock)
+            menu.addAction("固定位置", this, [this] { setSelectionPositionLocked(true); });
+        if (canUnlock)
+            menu.addAction("解除固定", this, [this] { setSelectionPositionLocked(false); });
+        if (canLock || canUnlock)
+            menu.addSeparator();
         auto *copy = menu.addAction("复制", this, &Canvas::copySelection);
         copy->setShortcut(QKeySequence::Copy);
-        copy->setEnabled(std::any_of(selected.cbegin(), selected.cend(), [](QGraphicsItem *i) { return i->type() == NodeItem::Type; }));
+        copy->setEnabled(canLock || canUnlock);
         addPaste();
         menu.addSeparator();
         menu.addAction("删除选中项", this, &Canvas::removeSelection);
@@ -2997,6 +3087,7 @@ void Canvas::finishEdit()
 void Canvas::resetGestures()
 {
     finishEdit();
+    ignoredDragButton = Qt::NoButton;
     spaceHeld = false;
     panButton = Qt::NoButton;
     resizingNode = QUuid{};
