@@ -13,6 +13,12 @@ struct Node {
     QPointF position;
     QJsonObject parameters;
     QSizeF customSize;
+
+    bool operator==(const Node &other) const
+    {
+        return id == other.id && type == other.type && position == other.position
+            && customSize == other.customSize && parameters == other.parameters;
+    }
 };
 
 struct Endpoint {
@@ -25,6 +31,8 @@ struct Connection {
     QUuid id;
     Endpoint from;
     Endpoint to;
+
+    bool operator==(const Connection &other) const { return id == other.id && from == other.from && to == other.to; }
 };
 
 class Graph {
@@ -38,6 +46,7 @@ public:
 
     const QMap<QUuid, Node> &nodes() const { return nodes_; }
     const QMap<QUuid, Connection> &connections() const { return connections_; }
+    bool operator==(const Graph &other) const { return nodes_ == other.nodes_ && connections_ == other.connections_; }
     const Node *node(const QUuid &id) const;
     bool hasWebApi() const;
 

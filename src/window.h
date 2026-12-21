@@ -6,7 +6,6 @@
 
 #include <QMainWindow>
 #include <QHash>
-#include <QSet>
 #include <QTimer>
 #include <memory>
 #include <optional>
@@ -88,10 +87,23 @@ private:
     void restoreLastProject();
     bool saveProject(bool saveAs = false);
     bool confirmReplace();
-    void markModified();
+    void recordEdit();
+    void stepHistory(int direction);
+    bool projectModified() const { return historyIndex != savedIndex; }
+    void updateHistoryActions();
     void updateTitle();
 
+    struct ProjectState {
+        Graph graph;
+        QHash<QUuid, QString> serialDrafts;
+        QHash<QUuid, QString> templateDrafts;
+    };
     Graph graph;
+    QList<ProjectState> history{ProjectState{}};
+    qsizetype historyIndex = 0;
+    qsizetype savedIndex = 0;
+    QAction *undoAction = nullptr;
+    QAction *redoAction = nullptr;
     GraphRunner runner;
     Canvas *canvas;
     QListWidget *library = nullptr;
@@ -119,7 +131,7 @@ private:
     QHash<QUuid, QString> textTemplateDrafts;
     QMap<QString, QFormLayout *> openMvForms;
     QMap<QString, bool> openMvExpanded;
-    QSet<QString> activeCsvDestinations;
+    QHash<QString, QUuid> activeCsvDestinations;
     QHash<QUuid, QString> recordingFileDestinations;
     QTimer serialPreviewTimer;
     quint64 projectGeneration = 0;
@@ -131,5 +143,4 @@ private:
     Appearance appearance = Appearance::System;
     std::optional<bool> darkAppearance;
     QRect pendingFrame;
-    bool modified = false;
 };

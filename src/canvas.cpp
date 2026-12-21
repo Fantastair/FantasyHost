@@ -1649,6 +1649,7 @@ Canvas::~Canvas()
 
 void Canvas::rebuild()
 {
+    pendingEdit = false;
     resetGestures();
     clearFileDrop();
     repaintTimer.stop();
@@ -1666,6 +1667,50 @@ void Canvas::rebuild()
         addNodeItem(node);
     for (const Connection &edge : graph.connections())
         addEdgeItem(edge);
+    viewport()->update();
+}
+
+void Canvas::restoreGraph(const Graph &previous)
+{
+    resetGestures();
+    clearFileDrop();
+    if (auto *grabber = workspace->mouseGrabberItem())
+        grabber->ungrabMouse();
+
+    // Keep live previews, recording buffers and viewport state on surviving cards.
+    const QSignalBlocker selection(workspace);
+    for (const Connection &edge : previous.connections()) {
+        if (!graph.connections().contains(edge.id))
+            removeEdgeItem(edge.id);
+    }
+    for (const Node &node : previous.nodes()) {
+        if (!graph.node(node.id))
+            removeNodeItem(node.id);
+    }
+    bool inserted = false;
+    for (const Node &node : graph.nodes()) {
+        const Node *old = previous.node(node.id);
+        if (!old) {
+            if (!inserted)
+                workspace->clearSelection();
+            inserted = true;
+            addNodeItem(node);
+            nodes.value(node.id)->setSelected(true);
+            continue;
+        }
+        NodeItem *item = nodes.value(node.id);
+        if (node.position != old->position)
+            item->setPos(node.position);
+        if (node.parameters != old->parameters || node.customSize != old->customSize) {
+            if (item->applySettings(node))
+                updateEdges(node.id);
+            scheduleRecordingViewport(node.id);
+        }
+    }
+    for (const Connection &edge : graph.connections()) {
+        if (!previous.connections().contains(edge.id))
+            addEdgeItem(edge);
+    }
     viewport()->update();
 }
 
@@ -1885,9 +1930,11 @@ void Canvas::addNodeItem(const Node &node)
         item->screenColorRequested = [this, id = node.id] { Q_EMIT screenColorRequested(id); };
     }
     item->moved = [this, id = node.id](QPointF position) {
-        graph.moveNode(id, position);
         updateEdges(id);
-        Q_EMIT graphChanged();
+        if (const Node *node = graph.node(id); node && node->position != position) {
+            graph.moveNode(id, position);
+            notifyEdit();
+        }
     };
     nodes.insert(node.id, item);
     workspace->addItem(item);
@@ -1895,6 +1942,9 @@ void Canvas::addNodeItem(const Node &node)
         const QString csvPath = node.parameters.value("csvPath").toString();
         if (!csvPath.isEmpty() && QFileInfo(csvPath).isFile()) {
             QTimer::singleShot(0, this, [this, id = node.id, csvPath] {
+                const Node *current = graph.node(id);
+                if (!current || current->parameters.value("csvPath") != csvPath)
+                    return;
                 const auto &edges = graph.connections();
                 if (std::none_of(edges.cbegin(), edges.cend(), [&](const Connection &edge) {
                         return edge.to.node == id && graph.usesFileSource(edge.from); }))
@@ -1902,6 +1952,14 @@ void Canvas::addNodeItem(const Node &node)
             });
         }
     }
+}
+
+void Canvas::removeNodeItem(const QUuid &id)
+{
+    dirtyNodes.remove(id);
+    changedViewports.remove(id);
+    cancelRecordingCsv(id);
+    delete nodes.take(id);
 }
 
 void Canvas::addEdgeItem(const Connection &edge)
@@ -1953,10 +2011,7 @@ void Canvas::removeSelection()
     }
     for (const QUuid &id : selectedNodes) {
         graph.removeNode(id);
-        dirtyNodes.remove(id);
-        changedViewports.remove(id);
-        cancelRecordingCsv(id);
-        delete nodes.take(id);
+        removeNodeItem(id);
     }
     selection.unblock();
     Q_EMIT topologyChanged();
@@ -2088,6 +2143,7 @@ void Canvas::updateNodeSettings(const Node &node, const QList<QUuid> &removedEdg
         updateEdges(node.id);
     }
     scheduleRecordingViewport(node.id);
+    notifyEdit();
 }
 
 bool Canvas::scopePaused(const QUuid &id) const
@@ -2626,7 +2682,7 @@ void Canvas::resizeCard(const QPoint &position)
         if (size != node->card().size() && graph.resizeNode(node->id, size)) {
             node->resizeCard(size);
             updateEdges(node->id);
-            Q_EMIT graphChanged();
+            notifyEdit();
         }
     }
 }
@@ -2792,6 +2848,7 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
         const QPoint position = event->position().toPoint();
         resizeCard(position);
         resizingNode = QUuid{};
+        finishEdit();
         viewport()->setCursor(spaceHeld ? Qt::OpenHandCursor : resizeGripAt(position) ? Qt::SizeFDiagCursor : Qt::ArrowCursor);
         event->accept();
         return;
@@ -2830,6 +2887,8 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
     QGraphicsView::mouseReleaseEvent(event);
+    if (event->button() == Qt::LeftButton)
+        finishEdit();
 }
 
 void Canvas::contextMenuEvent(QContextMenuEvent *event)
@@ -2920,8 +2979,24 @@ void Canvas::keyReleaseEvent(QKeyEvent *event)
     }
 }
 
+void Canvas::notifyEdit()
+{
+    // Dragging a group, a resize grip or a color slider produces many changes per gesture.
+    if (!resizingNode.isNull() || workspace->mouseGrabberItem())
+        pendingEdit = true;
+    else
+        Q_EMIT graphChanged();
+}
+
+void Canvas::finishEdit()
+{
+    if (std::exchange(pendingEdit, false))
+        Q_EMIT graphChanged();
+}
+
 void Canvas::resetGestures()
 {
+    finishEdit();
     spaceHeld = false;
     panButton = Qt::NoButton;
     resizingNode = QUuid{};

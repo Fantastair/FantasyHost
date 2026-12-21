@@ -1,11 +1,13 @@
 #include "window.h"
 #include "canvas.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
+#include <QGraphicsItem>
 #include <QLineEdit>
 #include <QLabel>
 #include <QListWidget>
@@ -62,6 +64,15 @@ class WindowTests : public QObject {
         checkInspector();
     }
 
+    void drag(QPointF from, QPointF to)
+    {
+        QWidget *view = canvas->viewport();
+        QTest::mousePress(view, Qt::LeftButton, {}, canvas->mapFromScene(from));
+        QTest::mouseMove(view, canvas->mapFromScene((from + to) / 2));
+        QTest::mouseMove(view, canvas->mapFromScene(to));
+        QTest::mouseRelease(view, Qt::LeftButton, {}, canvas->mapFromScene(to));
+    }
+
 private Q_SLOTS:
     void init()
     {
@@ -79,6 +90,141 @@ private Q_SLOTS:
     }
 
     void cleanup() { window.reset(); }
+
+    void projectHistory()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("history.fhgraph");
+        QString error;
+        QVERIFY(dir.isValid() && Graph().save(path, error));
+        window->openProject(path);
+        auto *undo = field<QAction>("undo");
+        auto *redo = field<QAction>("redo");
+        QVERIFY(!undo->isEnabled() && !redo->isEnabled());
+        add("serial");
+        add("scope");
+        QTest::keySequence(canvas, QKeySequence::Save);
+        QVERIFY(!window->isWindowModified() && undo->isEnabled());
+
+        QTest::keyClick(canvas, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(canvas->scene()->items().size(), 1);
+        QVERIFY(window->isWindowModified() && redo->isEnabled());
+        undo->trigger();
+        QVERIFY(canvas->scene()->items().isEmpty() && !undo->isEnabled());
+        QTest::keyClick(canvas, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(canvas->scene()->items().size(), 1);
+#ifdef Q_OS_WIN
+        QTest::keyClick(canvas, Qt::Key_Y, Qt::ControlModifier);
+#else
+        redo->trigger();
+#endif
+        QCOMPARE(canvas->scene()->items().size(), 2);
+        QVERIFY(!window->isWindowModified() && !redo->isEnabled());
+
+        // A new branch at the same depth as the saved project must still be dirty.
+        undo->trigger();
+        add("filter");
+        QVERIFY(window->isWindowModified() && !redo->isEnabled());
+        QTest::keySequence(canvas, QKeySequence::Save);
+        QVERIFY(!window->isWindowModified());
+        window->openProject(path);
+        QVERIFY(!undo->isEnabled() && !redo->isEnabled());
+    }
+
+    void undoChannelChange()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("scope.fhgraph");
+        Graph project;
+        const auto serial = project.addNode("serial", {});
+        const auto scope = project.addNode("scope", {400, 0});
+        QVERIFY(project.setParameter(scope, "channels", 2));
+        QVERIFY(project.setParameter(scope, "triggerChannel", 2));
+        QString error;
+        QVERIFY(!project.connect({serial, "out"}, {scope, "ch2"}, nullptr, error).isNull());
+        QVERIFY(dir.isValid() && project.save(path, error));
+        window->openProject(path);
+        canvas->selectNode(scope);
+        field<QDoubleSpinBox>("channels")->stepDown();
+        QCOMPARE(canvas->scene()->items().size(), 2);
+        QCOMPARE(field<QDoubleSpinBox>("triggerChannel")->value(), 1.0);
+
+        field<QAction>("undo")->trigger();
+        QCOMPARE(canvas->scene()->items().size(), 3);
+        QCOMPARE(canvas->selectedNode(), scope);
+        QCOMPARE(field<QDoubleSpinBox>("channels")->value(), 2.0);
+        QCOMPARE(field<QDoubleSpinBox>("triggerChannel")->value(), 2.0);
+        QVERIFY(!window->isWindowModified());
+        field<QAction>("redo")->trigger();
+        QCOMPARE(canvas->scene()->items().size(), 2);
+        QCOMPARE(field<QDoubleSpinBox>("channels")->value(), 1.0);
+        QVERIFY(window->isWindowModified());
+    }
+
+    void undoGestures()
+    {
+        window->resize(1260, 740);
+        add("scope");
+        const auto id = canvas->selectedNode();
+        canvas->setScopePaused(id, true);
+        auto *card = canvas->scene()->selectedItems().first();
+        const QPointF start = card->pos();
+        const QSizeF size = card->boundingRect().size();
+        const QPointF grip = card->sceneBoundingRect().bottomRight() - QPointF(22, 17);
+        drag(grip, grip + QPointF(40, 24));
+        const auto resized = card->boundingRect().size();
+        QVERIFY(resized.width() > size.width());
+        drag(start + QPointF(50, 20), start + QPointF(100, 54));
+        const auto moved = card->pos();
+        QVERIFY(moved != start);
+
+        auto *undo = field<QAction>("undo");
+        auto *redo = field<QAction>("redo");
+        undo->trigger();
+        QCOMPARE(card->pos(), start);
+        QCOMPARE(card->boundingRect().size(), resized);
+        undo->trigger();
+        QCOMPARE(card->boundingRect().size(), size);
+        redo->trigger();
+        redo->trigger();
+        QCOMPARE(card->pos(), moved);
+        QCOMPARE(card->boundingRect().size(), resized);
+        QVERIFY(canvas->scopePaused(id));
+    }
+
+    void undoConnectedSelection()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("connected.fhgraph");
+        Graph project;
+        const auto source = project.addNode("serial", {});
+        const auto sink = project.addNode("scope", {350, 0});
+        QString error;
+        QVERIFY(!project.connect({source, "out"}, {sink, "ch1"}, nullptr, error).isNull());
+        QVERIFY(dir.isValid() && project.save(path, error));
+        window->openProject(path);
+        for (auto *item : canvas->scene()->items())
+            item->setSelected(true);
+        canvas->copySelection();
+        canvas->pasteClipboard({0, 360});
+        QCOMPARE(canvas->scene()->items().size(), 6);
+        auto *undo = field<QAction>("undo");
+        auto *redo = field<QAction>("redo");
+        undo->trigger();
+        QCOMPARE(canvas->scene()->items().size(), 3);
+        QVERIFY(!window->isWindowModified());
+        redo->trigger();
+        QCOMPARE(canvas->scene()->selectedItems().size(), 2);
+        QTest::keyClick(canvas, Qt::Key_Delete);
+        QCOMPARE(canvas->scene()->items().size(), 3);
+        undo->trigger();
+        QCOMPARE(canvas->scene()->items().size(), 6);
+        redo->trigger();
+        QTest::keySequence(canvas, QKeySequence::Save);
+        Graph saved;
+        QVERIFY(Graph::load(path, saved, error));
+        QVERIFY(saved == project);
+    }
 
     void filterForm()
     {
@@ -140,11 +286,24 @@ private Q_SLOTS:
         auto *toggle = field<QPushButton>("serialToggle");
         QVERIFY(!toggle->isEnabled());
         auto *port = field<QComboBox>("serialPortSelector")->lineEdit();
+        port->setFocus();
         QTest::keyClicks(port, "test-port");
         QVERIFY(toggle->isEnabled());
+        canvas->setFocus();
+        QTest::keySequence(canvas, QKeySequence::Undo);
+        QCOMPARE(canvas->selectedNode(), first);
+        QVERIFY(field<QComboBox>("serialPortSelector")->currentText().isEmpty());
+        QTest::keySequence(canvas, QKeySequence::Redo);
+        QCOMPARE(field<QComboBox>("serialPortSelector")->currentText(), QString("test-port"));
         auto *input = field<QPlainTextEdit>("serialInput");
         input->setFocus();
-        QTest::keyClicks(input, "AA 55");
+        QTest::keyClicks(input, "AA");
+        QTest::keySequence(input, QKeySequence::Undo);
+        QCOMPARE(window->focusWidget(), input);
+        QVERIFY(input->toPlainText().isEmpty());
+        QTest::keySequence(input, QKeySequence::Redo);
+        QCOMPARE(input->toPlainText(), QString("AA"));
+        QTest::keyClicks(input, " 55");
         QVERIFY(!field<QPushButton>("serialSendButton")->isEnabled());
         add("serial", true);
         QVERIFY(field<QPlainTextEdit>("serialInput")->toPlainText().isEmpty());
@@ -201,6 +360,11 @@ private Q_SLOTS:
         QTRY_VERIFY(field<QPushButton>("webApiEditRoutes")->text().contains('2'));
         canvas->removeSelection();
         QVERIFY(item->flags().testFlag(Qt::ItemIsEnabled));
+        field<QAction>("undo")->trigger();
+        QVERIFY(!item->flags().testFlag(Qt::ItemIsEnabled));
+        QVERIFY(field<QPushButton>("webApiEditRoutes")->text().contains('2'));
+        field<QAction>("redo")->trigger();
+        QVERIFY(item->flags().testFlag(Qt::ItemIsEnabled));
     }
 
     void templateDraft()
@@ -217,6 +381,10 @@ private Q_SLOTS:
         editor->setFocus();
         editor->selectAll();
         QTest::keyClicks(editor, "edited");
+        QVERIFY(window->isWindowModified());
+        canvas->removeSelection();
+        field<QAction>("undo")->trigger();
+        QCOMPARE(field<QPlainTextEdit>("textTemplateInput")->toPlainText(), QString("edited"));
         QVERIFY(window->isWindowModified());
         canvas->scene()->clearSelection();
         bool returned = false;

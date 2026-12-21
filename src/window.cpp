@@ -370,7 +370,7 @@ MainWindow::MainWindow(QWidget *parent)
     zoomStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     statusBar()->addPermanentWidget(zoomStatus);
 
-    connect(canvas, &Canvas::graphChanged, this, &MainWindow::markModified);
+    connect(canvas, &Canvas::graphChanged, this, &MainWindow::recordEdit);
     connect(canvas, &Canvas::topologyChanged, this, &MainWindow::syncGraph);
     connect(canvas, &Canvas::controlActivated, &runner, &GraphRunner::activateControl);
     connect(canvas, &Canvas::colorPicked, this, [this](const QUuid &id, const QColor &color) {
@@ -519,6 +519,19 @@ void MainWindow::createActions()
     quit->setMenuRole(QAction::QuitRole);
     quit->setShortcut(QKeySequence::Quit);
 
+    auto *edit = menu->addMenu("编辑(&E)");
+    undoAction = edit->addAction("撤销", this, [this] { stepHistory(-1); });
+    undoAction->setObjectName("undo");
+    undoAction->setShortcuts(QKeySequence::Undo);
+    redoAction = edit->addAction("重做", this, [this] { stepHistory(1); });
+    redoAction->setObjectName("redo");
+    QList<QKeySequence> redoKeys = QKeySequence::keyBindings(QKeySequence::Redo);
+    const QKeySequence shiftZ(Qt::CTRL | Qt::SHIFT | Qt::Key_Z);
+    if (!redoKeys.contains(shiftZ))
+        redoKeys.append(shiftZ);
+    redoAction->setShortcuts(redoKeys);
+    updateHistoryActions();
+
     auto *view = menu->addMenu("视图(&V)");
     QAction *fit = view->addAction("适配画布", canvas, &Canvas::fitGraph);
     fit->setShortcut(Qt::Key_Home);
@@ -560,11 +573,14 @@ void MainWindow::createActions()
     bar->setToolButtonStyle(integrated ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
     bar->setIconSize(integrated ? QSize(16, 16) : QSize(18, 18));
     actionIcons = {{newAction, WorkspaceIcon::New}, {openAction, WorkspaceIcon::Open},
-                   {saveAction, WorkspaceIcon::Save}, {fit, WorkspaceIcon::Fit}};
+                   {saveAction, WorkspaceIcon::Save}, {undoAction, WorkspaceIcon::Undo},
+                   {redoAction, WorkspaceIcon::Redo}, {fit, WorkspaceIcon::Fit}};
     newAction->setIconText("新建");
     openAction->setIconText("打开");
     saveAction->setIconText("保存");
     bar->addActions({newAction, openAction, saveAction});
+    bar->addSeparator();
+    bar->addActions({undoAction, redoAction});
     bar->addSeparator();
     bar->addAction(fit);
 #ifdef Q_OS_WIN
@@ -941,9 +957,21 @@ void MainWindow::syncGraph()
     const auto removed = [this](auto it) { return !graph.node(it.key()); };
     recordingFileDestinations.removeIf(removed);
     serialHistory.removeIf(removed);
-    serialDrafts.removeIf(removed);
-    if (textTemplateDrafts.removeIf(removed) && textTemplateDrafts.isEmpty())
-        updateTitle();
+    // Only park drafts for cards leaving the graph. Other editors keep their latest text.
+    const auto parkDrafts = [&](auto &drafts, auto &parked) {
+        drafts.removeIf([&](auto it) {
+            if (!removed(it))
+                return false;
+            parked.insert(it.key(), it.value());
+            return true;
+        });
+    };
+    parkDrafts(serialDrafts, history[historyIndex].serialDrafts);
+    parkDrafts(textTemplateDrafts, history[historyIndex].templateDrafts);
+    for (auto &id : activeCsvDestinations) {
+        if (!graph.node(id))
+            id = QUuid{};
+    }
     const bool canAddApi = !graph.hasWebApi();
     for (int row = 0; row < library->count(); ++row) {
         auto *item = library->item(row);
@@ -1216,8 +1244,12 @@ void MainWindow::addParameterEditor(QFormLayout *form, const Node &node, const P
     } else if (parameter.kind == ParameterKind::SerialPort) {
         auto *combo = new PortSelector(definition.id == openMvType, formPane);
         combo->setEditText(current.toString());
-        connect(combo, &QComboBox::currentTextChanged, this, [this, id, key = parameter.id](const QString &text) {
-            setParameter(id, key, text);
+        const auto commit = [this, id, key = parameter.id, combo] {
+            setParameter(id, key, combo->currentText());
+        };
+        connect(combo, &QComboBox::activated, this, commit);
+        connect(combo->lineEdit(), &QLineEdit::editingFinished, this, commit);
+        connect(combo, &QComboBox::currentTextChanged, this, [this, id](const QString &text) {
             if (serialSend && inspectedNode == id) {
                 if (auto *toggle = inspectorDock->findChild<QPushButton *>("serialToggle"))
                     toggle->setEnabled(!text.trimmed().isEmpty());
@@ -1707,17 +1739,17 @@ void MainWindow::saveRecordingCsv(const QUuid &id, bool saveAs)
     auto *worker = QThread::create([snapshot = canvas->recordingCsv(id), path, result] {
         result->success = snapshot.save(path, result->error);
     });
-    activeCsvDestinations.insert(destination);
+    activeCsvDestinations.insert(destination, id);
     worker->setParent(this);
     connect(worker, &QThread::finished, this, [this, result, destination, id, path, target, reportError, linkedDestination,
                                              generation = projectGeneration] {
-        activeCsvDestinations.remove(destination);
+        const QUuid owner = activeCsvDestinations.take(destination);
         if (!result->success) {
             reportError(result->error);
             return;
         }
-        // A reopened project may reuse the very same node IDs.
-        if (generation != projectGeneration)
+        // Reopening a project or undoing a deletion can reuse the same node IDs.
+        if (generation != projectGeneration || owner != id)
             return;
         if (const Node *current = graph.node(id); !linkedDestination && current && current->parameters.value("csvPath").toString() != path)
             setParameter(id, "csvPath", path);
@@ -1821,7 +1853,6 @@ void MainWindow::setParameter(const QUuid &id, const QString &parameter, const Q
         runner.sync(graph);
         statusBar()->showMessage(QString("端口已变更，已移除 %1 条连线。").arg(removed.size()), 6500);
     }
-    markModified();
 }
 
 void MainWindow::toggleDevice(const QUuid &id)
@@ -1843,6 +1874,7 @@ void MainWindow::toggleDevice(const QUuid &id)
 
 void MainWindow::commitInspectorEdits()
 {
+    canvas->finishEdit();
     QWidget *focused = QApplication::focusWidget();
     if (focused && inspectorDock->isAncestorOf(focused)
         && (qobject_cast<QLineEdit *>(focused) || qobject_cast<QAbstractSpinBox *>(focused)
@@ -1871,7 +1903,9 @@ void MainWindow::setProject(Graph next, const QString &path)
     textTemplateDrafts.clear();
     graph = std::move(next);
     projectPath = path;
-    modified = false;
+    history = {ProjectState{graph}};
+    historyIndex = savedIndex = 0;
+    updateHistoryActions();
     updateTitle();
     canvas->rebuild();
     syncGraph();
@@ -1896,10 +1930,10 @@ void MainWindow::openProject(const QString &path)
         return;
     }
     commitInspectorEdits();
-    const bool hadEdits = modified;
+    const bool hadEdits = projectModified();
     if (confirmReplace()) {
         // Saving in the prompt may have just replaced the file we parsed above.
-        if (hadEdits && !modified && QFileInfo(path) == QFileInfo(projectPath))
+        if (hadEdits && !projectModified() && QFileInfo(path) == QFileInfo(projectPath))
             opened = graph;
         setProject(std::move(opened), QFileInfo(path).absoluteFilePath());
         statusBar()->showMessage("工程已打开", 3200);
@@ -1950,7 +1984,6 @@ void MainWindow::importProject()
     canvas->addInsertedNodes(added);
     if (wasEmpty)
         canvas->fitGraph();
-    markModified();
     statusBar()->showMessage(QString("已导入 %1 个模块").arg(added.size()), 4500);
 }
 
@@ -1961,7 +1994,7 @@ void MainWindow::restoreLastProject()
     const QString path = QSettings().value(lastProjectSetting).toString();
     if (path.isEmpty() || !QFileInfo(path).isFile())
         return;
-    if (modified || !projectPath.isEmpty())
+    if (projectModified() || !projectPath.isEmpty())
         return;
     Graph opened;
     QString error;
@@ -1991,7 +2024,7 @@ bool MainWindow::saveProject(bool saveAs)
         return false;
     }
     projectPath = QFileInfo(path).absoluteFilePath();
-    modified = false;
+    savedIndex = historyIndex;
     updateTitle();
     statusBar()->showMessage(textTemplateDrafts.isEmpty() ? "工程已保存"
         : QString("工程已保存，%1 份未应用的模板草稿未写入").arg(textTemplateDrafts.size()), 4500);
@@ -2001,6 +2034,7 @@ bool MainWindow::saveProject(bool saveAs)
 bool MainWindow::confirmReplace()
 {
     commitInspectorEdits();
+    const bool modified = projectModified();
     const bool drafts = !textTemplateDrafts.isEmpty();
     if (!modified && !drafts)
         return true;
@@ -2027,12 +2061,74 @@ bool MainWindow::confirmReplace()
     return false;
 }
 
-void MainWindow::markModified()
+void MainWindow::recordEdit()
 {
-    if (!modified) {
-        modified = true;
-        updateTitle();
+    if (graph == history.at(historyIndex).graph)
+        return;
+    // Graph's maps are implicitly shared. Only an edited map detaches on the next edit.
+    constexpr qsizetype maxEdits = 100;
+    history.resize(historyIndex + 1);
+    if (savedIndex > historyIndex)
+        savedIndex = -1;
+    history.append(ProjectState{graph});
+    if (history.size() > maxEdits + 1) {
+        history.removeFirst();
+        if (savedIndex >= 0)
+            --savedIndex;
     }
+    historyIndex = history.size() - 1;
+    updateHistoryActions();
+    updateTitle();
+}
+
+void MainWindow::stepHistory(int direction)
+{
+    canvas->setFocus(Qt::OtherFocusReason);
+    canvas->finishEdit();
+    const qsizetype target = historyIndex + direction;
+    if (target < 0 || target >= history.size())
+        return;
+    const Graph &next = history.at(target).graph;
+    QList<QUuid> changedParameters;
+    for (const Node &node : next.nodes()) {
+        const Node *old = graph.node(node.id);
+        if (!old || node.parameters == old->parameters)
+            continue;
+        auto *api = runner.webApi(node.id);
+        if (runner.isOpen(node.id) || (api && !api->baseUrl().isEmpty())) {
+            const auto &definition = *moduleDefinition(node.type);
+            for (const auto &parameter : definition.parameters) {
+                if (!parameter.live && node.parameters.value(parameter.id) != old->parameters.value(parameter.id)) {
+                    statusBar()->showMessage(QString("请先停止%1，再更改%2。").arg(definition.name, parameter.label), 4500);
+                    return;
+                }
+            }
+        }
+        changedParameters.append(node.id);
+    }
+
+    const Graph previous = graph;
+    graph = next;
+    canvas->restoreGraph(previous);
+    for (const QUuid &id : changedParameters)
+        runner.updateParameters(*graph.node(id));
+    syncGraph();
+    historyIndex = target;
+    serialDrafts.insert(std::exchange(history[target].serialDrafts, {}));
+    textTemplateDrafts.insert(std::exchange(history[target].templateDrafts, {}));
+    // Moving a card should leave any local text editing history intact.
+    if (inspectedNode.isNull() || inspectedNode != canvas->selectedNode() || changedParameters.contains(inspectedNode)
+        || !previous.connections().isSharedWith(graph.connections()))
+        refreshInspector();
+    updateHistoryActions();
+    updateTitle();
+    statusBar()->showMessage(direction < 0 ? "已撤销" : "已重做", 1800);
+}
+
+void MainWindow::updateHistoryActions()
+{
+    undoAction->setEnabled(historyIndex > 0);
+    redoAction->setEnabled(historyIndex + 1 < history.size());
 }
 
 void MainWindow::updateTitle()
@@ -2040,7 +2136,7 @@ void MainWindow::updateTitle()
     const QString name = projectPath.isEmpty() ? QString("未命名工程") : QFileInfo(projectPath).completeBaseName();
     const QString appName = QApplication::applicationDisplayName();
     setWindowTitle(QString("%1[*]  |  %2").arg(name, appName));
-    setWindowModified(modified || !textTemplateDrafts.isEmpty());
+    setWindowModified(projectModified() || !textTemplateDrafts.isEmpty());
 #ifdef Q_OS_WIN
     if (workspaceTitle)
         workspaceTitle->setText(name + (isWindowModified() ? " *" : "") + "  ·  " + appName);

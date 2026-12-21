@@ -21,6 +21,8 @@ public:
     explicit Canvas(Graph &graph, QWidget *parent = nullptr);
     ~Canvas() override;
     void rebuild();
+    void restoreGraph(const Graph &previous);
+    void finishEdit();
     void addModule(const QString &type);
     void addInsertedNodes(const QList<QUuid> &nodeIds);
     void copySelection();
@@ -122,6 +124,7 @@ private:
     void updateFileDrop(const QPoint &position);
     void clearFileDrop();
     void addNodeItem(const Node &node);
+    void removeNodeItem(const QUuid &id);
     void addEdgeItem(const Connection &edge);
     void removeEdgeItem(const QUuid &id);
     void updateEdges(const QUuid &node);
@@ -129,6 +132,7 @@ private:
     QString wireError(const PortHit &target) const;
     void updateWire(const QPoint &position);
     void cancelWire();
+    void notifyEdit();
     void resetGestures();
     NodeItem *resizeGripAt(const QPoint &position) const;
     void resizeCard(const QPoint &position);
@@ -167,6 +171,7 @@ private:
     std::optional<PortHit> wireTarget;
     bool wireValid = false;
     QGraphicsPathItem *draftWire = nullptr;
+    bool pendingEdit = false;
     QUuid resizingNode;
     QPointF resizeOrigin;
     QSizeF resizeInitialSize;

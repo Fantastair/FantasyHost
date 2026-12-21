@@ -1,6 +1,7 @@
 #include "theme.h"
 
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEngine>
 #include <QPixmap>
 #include <initializer_list>
@@ -265,6 +266,19 @@ void drawIcon(QPainter &p, WorkspaceIcon symbol)
         polyline({{6, 8}, {9, 11}, {12, 8}});
         polyline({{3, 11}, {3, 15}, {15, 15}, {15, 11}});
         break;
+    case WorkspaceIcon::Undo:
+    case WorkspaceIcon::Redo: {
+        if (symbol == WorkspaceIcon::Redo) {
+            p.translate(18, 0);
+            p.scale(-1, 1);
+        }
+        polyline({{6.5, 2.5}, {2.5, 6.5}, {6.5, 10.5}});
+        QPainterPath path(QPointF(3, 6.5));
+        path.lineTo(10, 6.5);
+        path.cubicTo(14, 6.5, 15.5, 9.5, 15.5, 14.5);
+        p.drawPath(path);
+        break;
+    }
     case WorkspaceIcon::Fit:
         polyline({{3, 7}, {3, 3}, {7, 3}});
         polyline({{11, 3}, {15, 3}, {15, 7}});
